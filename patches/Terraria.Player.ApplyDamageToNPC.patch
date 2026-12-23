@@ -1,0 +1,13 @@
+--- a/Terraria/Player.cs
++++ b/Terraria/Player.cs
+@@
+		int dmg = npc.StrikeNPC(damage, knockback, direction, crit, fromNet: false, whoAmI);
++		+		ObservationRecord? observation = Terraria.Zaza.AntiCheatObservation.Instance.ObserveDamage(
++			Main.player[whoAmI].name,
++			dmg,
++			crit);
++		if (observation is ObservationRecord record)
++		{
++			Main.NewText(record.ToString(), 255, 180, 80);
++		}
+		if (accDreamCatcher)
