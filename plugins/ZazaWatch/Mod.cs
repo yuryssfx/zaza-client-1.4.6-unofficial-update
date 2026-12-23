@@ -17,22 +17,33 @@ namespace ZazaWatch
 	{
 		private static readonly string[] Tabs = { "Monitor", "Journal" };
 		private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(1);
-		private static readonly TimeSpan RepeatInterval = TimeSpan.FromSeconds(10);
 		private static Mod _instance;
 
 		private readonly object _sync = new object();
-		private readonly Dictionary<string, DateTime> _lastAlertByKey =
-			new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-		private readonly List<string> _recentEntries = new List<string>();
+		private readonly Dictionary<int, PlayerObservation> _alertsByPlayer =
+			new Dictionary<int, PlayerObservation>();
+		private readonly ScrollView _journalScroll = new ScrollView();
 		private readonly DraggablePanel _panel =
 			new DraggablePanel("zaza-watch", "Zaza Watch", 430, 360);
 
 		private ILogger _log;
 		private Config _config;
 		private Harmony _harmony;
+		private FieldInfo _playersField;
+		private FieldInfo _projectilesField;
+		private FieldInfo _localPlayerField;
+		private FieldInfo _activeField;
+		private FieldInfo _projectileActiveField;
+		private FieldInfo _maxMinionsField;
+		private FieldInfo _nameField;
+		private FieldInfo _ownerField;
+		private FieldInfo _minionSlotsField;
+		private FieldInfo _lifeField;
+		private FieldInfo _damageSourcePlayerField;
 		private DateTime _lastScanUtc;
 		private int _activeTab;
 		private bool _runtimeFieldsValidated;
+		private bool _scanFailureLogged;
 
 		public override void Initialize(ModContext context)
 		{
@@ -61,11 +72,13 @@ namespace ZazaWatch
 		public void OnWorldLoad()
 		{
 			_lastScanUtc = DateTime.MinValue;
+			ClearObservations();
 		}
 
 		public void OnWorldUnload()
 		{
 			_lastScanUtc = DateTime.MinValue;
+			ClearObservations();
 		}
 
 		public override void Unload()
@@ -130,11 +143,32 @@ namespace ZazaWatch
 		private void ValidateRuntimeFields()
 		{
 			Type mainType = AccessTools.TypeByName("Terraria.Main");
-			if (mainType == null
-				|| AccessTools.Field(mainType, "player") == null
-				|| AccessTools.Field(mainType, "projectile") == null)
+			Type playerType = AccessTools.TypeByName("Terraria.Player");
+			Type projectileType = AccessTools.TypeByName("Terraria.Projectile");
+			Type deathReasonType = AccessTools.TypeByName("Terraria.DataStructures.PlayerDeathReason");
+			if (mainType == null || playerType == null || projectileType == null || deathReasonType == null)
 			{
-				_log.Warn("Zaza Watch could not resolve player/projectile arrays; minion monitoring is unavailable.");
+				_log.Warn("Zaza Watch could not resolve Terraria runtime types; monitoring is unavailable.");
+				return;
+			}
+
+			_playersField = AccessTools.Field(mainType, "player");
+			_projectilesField = AccessTools.Field(mainType, "projectile");
+			_localPlayerField = AccessTools.Field(mainType, "myPlayer");
+			_activeField = AccessTools.Field(playerType, "active");
+			_projectileActiveField = AccessTools.Field(projectileType, "active");
+			_maxMinionsField = AccessTools.Field(playerType, "maxMinions");
+			_nameField = AccessTools.Field(playerType, "name");
+			_ownerField = AccessTools.Field(projectileType, "owner");
+			_minionSlotsField = AccessTools.Field(projectileType, "minionSlots");
+			_lifeField = AccessTools.Field(playerType, "statLife");
+			_damageSourcePlayerField = AccessTools.Field(deathReasonType, "_sourcePlayerIndex");
+			if (_playersField == null || _projectilesField == null || _localPlayerField == null
+				|| _activeField == null || _projectileActiveField == null
+				|| _maxMinionsField == null || _nameField == null
+				|| _ownerField == null || _minionSlotsField == null || _lifeField == null)
+			{
+				_log.Warn("Zaza Watch could not resolve required Terraria fields; monitoring is unavailable.");
 				return;
 			}
 
@@ -143,8 +177,7 @@ namespace ZazaWatch
 
 		private void OnPostUpdate()
 		{
-			if (!_config.Enabled
-				|| !_runtimeFieldsValidated
+			if (!_runtimeFieldsValidated
 				|| !Game.IsClient
 				|| !Game.InWorld)
 			{
@@ -158,172 +191,277 @@ namespace ZazaWatch
 			}
 
 			_lastScanUtc = now;
-			ScanRemoteMinionCounts();
+			try
+			{
+				ScanRemoteMinionCounts(_config.Enabled);
+			}
+			catch (ArgumentException ex)
+			{
+				DisableMinionScan($"invalid Terraria field data: {ex.Message}");
+			}
+			catch (FieldAccessException ex)
+			{
+				DisableMinionScan($"Terraria field access failed: {ex.Message}");
+			}
+			catch (InvalidCastException ex)
+			{
+				DisableMinionScan($"unexpected Terraria field type: {ex.Message}");
+			}
+			catch (FormatException ex)
+			{
+				DisableMinionScan($"invalid Terraria numeric value: {ex.Message}");
+			}
+			catch (OverflowException ex)
+			{
+				DisableMinionScan($"out-of-range Terraria numeric value: {ex.Message}");
+			}
+			catch (TargetException ex)
+			{
+				DisableMinionScan($"Terraria field target mismatch: {ex.Message}");
+			}
 		}
 
-		private void ScanRemoteMinionCounts()
+		private void ScanRemoteMinionCounts(bool checkMinions)
 		{
-			Type mainType = AccessTools.TypeByName("Terraria.Main");
-			Array players = AccessTools.Field(mainType, "player").GetValue(null) as Array;
-			Array projectiles = AccessTools.Field(mainType, "projectile").GetValue(null) as Array;
-			FieldInfo localPlayerField = AccessTools.Field(mainType, "myPlayer");
+			Array players = _playersField.GetValue(null) as Array;
 
-			if (players == null || projectiles == null || localPlayerField == null)
+			if (players == null)
 			{
-				_log.Warn("Zaza Watch could not read current player/projectile state; minion monitoring paused.");
+				_log.Warn("Zaza Watch could not read the current player array; monitoring paused.");
 				_runtimeFieldsValidated = false;
 				return;
 			}
 
-			int localPlayer = (int)localPlayerField.GetValue(null);
+			int localPlayer = (int)_localPlayerField.GetValue(null);
+			float[] observedSlots = new float[players.Length];
+			bool[] activePlayers = new bool[players.Length];
+			string[] playerNames = new string[players.Length];
+			float[] maxMinionsByPlayer = new float[players.Length];
+
 			for (int playerIndex = 0; playerIndex < players.Length; playerIndex++)
 			{
-				if (playerIndex == localPlayer)
+				object player = players.GetValue(playerIndex);
+				if (player == null || !(bool)_activeField.GetValue(player))
+				{
+					continue;
+				}
+
+				activePlayers[playerIndex] = true;
+				playerNames[playerIndex] = _nameField.GetValue(player) as string;
+				if (checkMinions)
+				{
+					maxMinionsByPlayer[playerIndex] = Convert.ToSingle(
+						_maxMinionsField.GetValue(player),
+						CultureInfo.InvariantCulture);
+				}
+			}
+
+			if (checkMinions)
+			{
+				Array projectiles = _projectilesField.GetValue(null) as Array;
+				if (projectiles == null)
+				{
+					DisableMinionScan("Terraria projectile array is unavailable.");
+					return;
+				}
+
+				for (int projectileIndex = 0; projectileIndex < projectiles.Length; projectileIndex++)
+				{
+					object projectile = projectiles.GetValue(projectileIndex);
+					if (projectile == null || !(bool)_projectileActiveField.GetValue(projectile))
+					{
+						continue;
+					}
+
+					int owner = (int)_ownerField.GetValue(projectile);
+					if (owner < 0 || owner >= observedSlots.Length || !activePlayers[owner])
+					{
+						continue;
+					}
+
+					float minionSlots = Convert.ToSingle(_minionSlotsField.GetValue(projectile), CultureInfo.InvariantCulture);
+					if (minionSlots > 0f)
+					{
+						observedSlots[owner] += minionSlots;
+					}
+				}
+			}
+
+			RemoveDisconnectedPlayers(activePlayers);
+			if (!checkMinions)
+			{
+				return;
+			}
+
+			for (int playerIndex = 0; playerIndex < players.Length; playerIndex++)
+			{
+				if (!activePlayers[playerIndex] || playerIndex == localPlayer)
 				{
 					continue;
 				}
 
 				object player = players.GetValue(playerIndex);
-				if (!TryReadField(player, "active", out bool active)
-					|| !active
-					|| !TryReadField(player, "maxMinions", out float maxMinions))
-				{
-					continue;
-				}
-
-				float observedSlots = 0f;
-				for (int projectileIndex = 0; projectileIndex < projectiles.Length; projectileIndex++)
-				{
-					object projectile = projectiles.GetValue(projectileIndex);
-					if (!TryReadField(projectile, "active", out bool projectileActive)
-						|| !projectileActive
-						|| !TryReadField(projectile, "owner", out int owner)
-						|| owner != playerIndex
-						|| !TryReadField(projectile, "minionSlots", out float minionSlots))
-					{
-						continue;
-					}
-
-					if (minionSlots > 0f)
-					{
-						observedSlots += minionSlots;
-					}
-				}
-
+				float maxMinions = maxMinionsByPlayer[playerIndex];
 				float allowedSlots = maxMinions + _config.MinionSlotAllowance;
-				if (observedSlots > allowedSlots)
+				if (observedSlots[playerIndex] > allowedSlots)
 				{
-					string playerName = TryReadField(player, "name", out string name) && !string.IsNullOrWhiteSpace(name)
-						? name
-						: $"Player {playerIndex}";
+					string playerName = string.IsNullOrWhiteSpace(playerNames[playerIndex])
+						? $"Player {playerIndex}"
+						: playerNames[playerIndex];
 					RecordObservation(
-						$"minions:{playerIndex}",
-						"Suspicious minion capacity",
-						$"{playerName}: observed {observedSlots:0.##} slots; reported capacity {maxMinions:0.##} + allowance {_config.MinionSlotAllowance}");
+						playerIndex,
+						playerName,
+						"Minion capacity",
+						$"{observedSlots[playerIndex]:0.##} slots observed; reported capacity {maxMinions:0.##} + allowance {_config.MinionSlotAllowance}");
 				}
 			}
+
 		}
 
 		private static void HurtPrefix(object __instance, object[] __args, MethodBase __originalMethod, ref int __state)
 		{
 			__state = -1;
 			Mod instance = _instance;
-			if (instance == null || !instance._config.Enabled || !Game.IsClient)
+			if (instance == null || instance._config == null || !instance._config.Enabled || !Game.IsClient)
 			{
 				return;
 			}
 
-			int pvpIndex = FindParameterIndex(__originalMethod, "pvp");
-			if (pvpIndex < 0 || __args[pvpIndex] is not bool isPvp || !isPvp)
+			try
 			{
-				return;
-			}
+				int pvpIndex = FindParameterIndex(__originalMethod, "pvp");
+				if (pvpIndex < 0 || __args[pvpIndex] is not bool isPvp || !isPvp)
+				{
+					return;
+				}
 
-			if (TryReadField(__instance, "statLife", out int life))
+				if (instance._lifeField != null)
+				{
+					__state = (int)instance._lifeField.GetValue(__instance);
+				}
+			}
+			catch (ArgumentException ex)
 			{
-				__state = life;
+				instance.LogHookFailure("PvP damage pre-check", ex);
+			}
+			catch (FieldAccessException ex)
+			{
+				instance.LogHookFailure("PvP damage pre-check", ex);
+			}
+			catch (InvalidCastException ex)
+			{
+				instance.LogHookFailure("PvP damage pre-check", ex);
+			}
+			catch (TargetException ex)
+			{
+				instance.LogHookFailure("PvP damage pre-check", ex);
 			}
 		}
 
 		private static void HurtPostfix(object __instance, object[] __args, MethodBase __originalMethod, int __state)
 		{
 			Mod instance = _instance;
-			if (instance == null || __state < 0 || !instance._config.Enabled)
+			if (instance == null || __state < 0 || instance._config == null || !instance._config.Enabled)
 			{
 				return;
 			}
 
-			int pvpIndex = FindParameterIndex(__originalMethod, "pvp");
-			if (pvpIndex < 0 || __args[pvpIndex] is not bool isPvp || !isPvp
-				|| !TryReadField(__instance, "statLife", out int lifeAfter))
+			try
 			{
-				return;
-			}
+				int pvpIndex = FindParameterIndex(__originalMethod, "pvp");
+				if (pvpIndex < 0 || __args[pvpIndex] is not bool isPvp || !isPvp
+					|| instance._lifeField == null)
+				{
+					return;
+				}
 
-			int actualDamage = Math.Max(0, __state - lifeAfter);
-			if (actualDamage < instance._config.DamageThreshold)
+				int lifeAfter = (int)instance._lifeField.GetValue(__instance);
+				int actualDamage = Math.Max(0, __state - lifeAfter);
+				if (actualDamage < instance._config.DamageThreshold)
+				{
+					return;
+				}
+
+				int damageSourceIndex = FindParameterIndex(__originalMethod, "damageSource");
+				object damageSource = damageSourceIndex >= 0 ? __args[damageSourceIndex] : null;
+				int attackerIndex = instance._damageSourcePlayerField != null && damageSource != null
+					? (int)instance._damageSourcePlayerField.GetValue(damageSource)
+					: -1;
+				string attackerName = instance.GetPlayerName(attackerIndex);
+				string victimName = instance._nameField?.GetValue(__instance) as string;
+				if (string.IsNullOrWhiteSpace(victimName))
+				{
+					victimName = "local player";
+				}
+
+				int critIndex = FindParameterIndex(__originalMethod, "Crit");
+				bool critical = critIndex >= 0 && __args[critIndex] is bool crit && crit;
+				instance.RecordObservation(
+					attackerIndex,
+					attackerName,
+					"High PvP damage",
+					$"{actualDamage} actual damage to {victimName}{(critical ? " (critical)" : "")}");
+			}
+			catch (ArgumentException ex)
 			{
-				return;
+				instance.LogHookFailure("PvP damage check", ex);
 			}
-
-			int damageSourceIndex = FindParameterIndex(__originalMethod, "damageSource");
-			object damageSource = damageSourceIndex >= 0 ? __args[damageSourceIndex] : null;
-			int attackerIndex = TryReadField(damageSource, "_sourcePlayerIndex", out int sourcePlayerIndex)
-				? sourcePlayerIndex
-				: -1;
-			string attackerName = GetPlayerName(attackerIndex);
-			string victimName = TryReadField(__instance, "name", out string name) && !string.IsNullOrWhiteSpace(name)
-				? name
-				: "local player";
-
-			int critIndex = FindParameterIndex(__originalMethod, "Crit");
-			bool critical = critIndex >= 0 && __args[critIndex] is bool crit && crit;
-			instance.RecordObservation(
-				$"damage:{attackerIndex}",
-				"High PvP damage",
-				$"{attackerName} dealt {actualDamage} actual damage to {victimName}{(critical ? " (critical)" : "")}");
+			catch (FieldAccessException ex)
+			{
+				instance.LogHookFailure("PvP damage check", ex);
+			}
+			catch (InvalidCastException ex)
+			{
+				instance.LogHookFailure("PvP damage check", ex);
+			}
+			catch (TargetException ex)
+			{
+				instance.LogHookFailure("PvP damage check", ex);
+			}
 		}
 
-		private static string GetPlayerName(int playerIndex)
+		private string GetPlayerName(int playerIndex)
 		{
-			Type mainType = AccessTools.TypeByName("Terraria.Main");
-			Array players = mainType == null ? null : AccessTools.Field(mainType, "player")?.GetValue(null) as Array;
+			Array players = _playersField?.GetValue(null) as Array;
 			if (players != null && playerIndex >= 0 && playerIndex < players.Length)
 			{
 				object player = players.GetValue(playerIndex);
-				if (TryReadField(player, "name", out string name) && !string.IsNullOrWhiteSpace(name))
+				if (player != null)
 				{
-					return name;
+					string name = _nameField?.GetValue(player) as string;
+					if (!string.IsNullOrWhiteSpace(name))
+					{
+						return name;
+					}
 				}
 			}
 
 			return playerIndex >= 0 ? $"Player {playerIndex}" : "Unknown player";
 		}
 
-		private void RecordObservation(string key, string category, string details)
+		private void RecordObservation(int playerIndex, string playerName, string category, string details)
 		{
+			if (playerIndex < 0)
+			{
+				return;
+			}
+
 			DateTime now = DateTime.UtcNow;
 			string entry;
 			lock (_sync)
 			{
-				if (_lastAlertByKey.TryGetValue(key, out DateTime lastAlert)
-					&& now - lastAlert < RepeatInterval)
+				if (_alertsByPlayer.ContainsKey(playerIndex))
 				{
 					return;
 				}
 
-				_lastAlertByKey[key] = now;
-				entry = $"[{now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)} UTC] {category}: {details}";
-				_recentEntries.Insert(0, entry);
-				if (_recentEntries.Count > 100)
-				{
-					_recentEntries.RemoveAt(_recentEntries.Count - 1);
-				}
+				entry = $"[{now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)} UTC] {playerName} — {category}: {details}";
+				_alertsByPlayer.Add(playerIndex, new PlayerObservation(entry));
 			}
 
-			_log.Warn(entry);
 			try
 			{
+				_log.Warn(entry);
 				string logDirectory = Path.Combine(
 					AppDomain.CurrentDomain.BaseDirectory,
 					"TerrariaModder",
@@ -337,12 +475,68 @@ namespace ZazaWatch
 			}
 			catch (IOException ex)
 			{
-				_log.Warn($"Zaza Watch could not append its journal: {ex.Message}");
+				LogHookFailure("observation journal write", ex);
 			}
 			catch (UnauthorizedAccessException ex)
 			{
-				_log.Warn($"Zaza Watch could not append its journal: {ex.Message}");
+				LogHookFailure("observation journal write", ex);
 			}
+			catch (ArgumentException ex)
+			{
+				LogHookFailure("observation journal write", ex);
+			}
+		}
+
+		private void RemoveDisconnectedPlayers(bool[] activePlayers)
+		{
+			lock (_sync)
+			{
+				List<int> disconnected = null;
+				foreach (int playerIndex in _alertsByPlayer.Keys)
+				{
+					if (playerIndex >= activePlayers.Length || !activePlayers[playerIndex])
+					{
+						if (disconnected == null)
+						{
+							disconnected = new List<int>();
+						}
+						disconnected.Add(playerIndex);
+					}
+				}
+
+				if (disconnected != null)
+				{
+					foreach (int playerIndex in disconnected)
+					{
+						_alertsByPlayer.Remove(playerIndex);
+					}
+				}
+			}
+		}
+
+		private void ClearObservations()
+		{
+			lock (_sync)
+			{
+				_alertsByPlayer.Clear();
+			}
+		}
+
+		private void DisableMinionScan(string reason)
+		{
+			_runtimeFieldsValidated = false;
+			if (_scanFailureLogged)
+			{
+				return;
+			}
+
+			_scanFailureLogged = true;
+			_log.Warn($"Zaza Watch paused minion monitoring: {reason}");
+		}
+
+		private void LogHookFailure(string operation, Exception ex)
+		{
+			_log?.Warn($"Zaza Watch {operation} failed safely: {ex.Message}");
 		}
 
 		private void DrawPanel()
@@ -379,30 +573,40 @@ namespace ZazaWatch
 				}
 				layout.Label($"Damage alert threshold: {_config.DamageThreshold}");
 				layout.Label($"Minion slot allowance: +{_config.MinionSlotAllowance}");
-				layout.Label("Repeated alerts are limited to one per player per 10 seconds.");
+				layout.Label("One alert per player stays here until they leave.");
 			}
 			else
 			{
-				layout.SectionHeader("Recent observations");
-				if (layout.Button("Clear visible journal"))
-				{
-					lock (_sync)
-					{
-						_recentEntries.Clear();
-					}
-				}
-
+				layout.SectionHeader("Players with active alerts");
 				lock (_sync)
 				{
-					int shown = Math.Min(8, _recentEntries.Count);
-					for (int i = 0; i < shown; i++)
-					{
-						layout.Label(_recentEntries[i]);
-					}
-					if (shown == 0)
+					List<PlayerObservation> alerts = new List<PlayerObservation>(_alertsByPlayer.Values);
+					int rowHeight = 38;
+					int availableHeight = Math.Max(0, _panel.ContentHeight - 70);
+					if (alerts.Count == 0)
 					{
 						layout.Label("No observations yet.");
 					}
+					_journalScroll.Begin(
+						layout.X,
+						layout.CurrentY,
+						layout.Width,
+						availableHeight,
+						alerts.Count * rowHeight);
+					for (int i = 0; i < alerts.Count; i++)
+					{
+						int rowY = i * rowHeight;
+						if (_journalScroll.IsVisible(rowY, rowHeight))
+						{
+							string text = TextUtil.Truncate(alerts[i].Message, _journalScroll.ContentWidth);
+							UIRenderer.DrawText(
+								text,
+								_journalScroll.ContentX,
+								_journalScroll.ContentY + rowY + 12,
+								UIColors.Text);
+						}
+					}
+					_journalScroll.End();
 				}
 			}
 
@@ -423,22 +627,14 @@ namespace ZazaWatch
 			return -1;
 		}
 
-		private static bool TryReadField<T>(object instance, string fieldName, out T value)
+		private sealed class PlayerObservation
 		{
-			value = default(T);
-			if (instance == null)
+			public PlayerObservation(string message)
 			{
-				return false;
+				Message = message;
 			}
 
-			FieldInfo field = AccessTools.Field(instance.GetType(), fieldName);
-			if (field == null || !(field.GetValue(instance) is T fieldValue))
-			{
-				return false;
-			}
-
-			value = fieldValue;
-			return true;
+			public string Message { get; }
 		}
 	}
 }

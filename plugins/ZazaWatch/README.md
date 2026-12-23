@@ -15,15 +15,17 @@ open it, then enable monitoring. It records:
 - Remote players whose currently visible minion-slot total exceeds their
   replicated capacity plus the configured allowance (default `+2`).
 
-Repeated observations of the same player/category are rate-limited to one per
-10 seconds. Entries are shown in the panel, written to the TerrariaModder
-client session log, and appended to
+Only the first alert per player is shown. It remains in the panel until that
+player leaves the world; a new player using the same slot can trigger a fresh
+alert. Entries are written to the TerrariaModder client session log and appended to
 `TerrariaModder/core/logs/zaza-watch-YYYY-MM-DD.log`.
 
 This is a client-side heuristic. PvP damage is only observable when this client
 receives that hit; the plugin cannot inspect damage dealt between other players
 unless the server broadcasts it. Minion capacity and projectile state can also
-be incomplete or delayed on a lagging client. Treat journal entries as leads
+be incomplete or delayed on a lagging client. The monitor scans visible active
+projectiles once per second and stops the minion scan if runtime fields cannot
+be read safely. Treat journal entries as leads
 for manual review, not proof.
 
 ## Build
