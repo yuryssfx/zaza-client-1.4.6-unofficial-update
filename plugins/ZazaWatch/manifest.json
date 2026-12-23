@@ -1,7 +1,7 @@
 {
   "id": "zaza-watch",
   "name": "Zaza Watch",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "framework_version": ">=0.4.0",
   "author": "yuryssfx",
   "description": "Client-side observation journal for unusually high PvP damage and minion counts.",

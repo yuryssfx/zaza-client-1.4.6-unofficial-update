@@ -14,5 +14,8 @@ namespace ZazaWatch
 
 		[Client, Label("Extra minion-slot allowance"), Description("Additional allowance for remote stat-sync uncertainty and the summoning buff/table."), Range(0, 8)]
 		public int MinionSlotAllowance { get; set; } = 2;
+
+		[Client, Label("Inventory increase threshold"), Description("Flag a local inventory item whose total stack increases by this many items per second."), Range(100, 10000)]
+		public int InventoryIncreaseThreshold { get; set; } = 1000;
 	}
 }

@@ -14,6 +14,8 @@ open it, then enable monitoring. It records:
   one.
 - Remote players whose currently visible minion-slot total exceeds their
   replicated capacity plus the configured allowance (default `+2`).
+- The local player's main inventory when the total stack of an item type
+  increases by `1000` or more per second (configurable).
 
 Only the first alert per player is shown. It remains in the panel until that
 player leaves the world; a new player using the same slot can trigger a fresh
@@ -27,6 +29,10 @@ be incomplete or delayed on a lagging client. The monitor scans visible active
 projectiles once per second and stops the minion scan if runtime fields cannot
 be read safely. Treat journal entries as leads
 for manual review, not proof.
+
+Terraria does not expose other players' full inventories to this client, so the
+rapid-inventory check only observes your own 50 main inventory slots. A large
+legitimate pickup or transfer can trigger it; it is not proof of duplication.
 
 ## Build
 

@@ -22,6 +22,7 @@ namespace ZazaWatch
 		private readonly object _sync = new object();
 		private readonly Dictionary<int, PlayerObservation> _alertsByPlayer =
 			new Dictionary<int, PlayerObservation>();
+		private readonly Dictionary<int, long> _lastInventoryTotals = new Dictionary<int, long>();
 		private readonly ScrollView _journalScroll = new ScrollView();
 		private readonly DraggablePanel _panel =
 			new DraggablePanel("zaza-watch", "Zaza Watch", 430, 360);
@@ -36,14 +37,19 @@ namespace ZazaWatch
 		private FieldInfo _projectileActiveField;
 		private FieldInfo _maxMinionsField;
 		private FieldInfo _nameField;
+		private FieldInfo _inventoryField;
+		private FieldInfo _itemTypeField;
+		private FieldInfo _itemStackField;
 		private FieldInfo _ownerField;
 		private FieldInfo _minionSlotsField;
 		private FieldInfo _lifeField;
 		private FieldInfo _damageSourcePlayerField;
 		private DateTime _lastScanUtc;
+		private DateTime _lastInventorySampleUtc;
 		private int _activeTab;
 		private bool _runtimeFieldsValidated;
 		private bool _scanFailureLogged;
+		private bool _hasInventoryBaseline;
 
 		public override void Initialize(ModContext context)
 		{
@@ -73,12 +79,14 @@ namespace ZazaWatch
 		{
 			_lastScanUtc = DateTime.MinValue;
 			ClearObservations();
+			ResetInventoryBaseline();
 		}
 
 		public void OnWorldUnload()
 		{
 			_lastScanUtc = DateTime.MinValue;
 			ClearObservations();
+			ResetInventoryBaseline();
 		}
 
 		public override void Unload()
@@ -145,8 +153,10 @@ namespace ZazaWatch
 			Type mainType = AccessTools.TypeByName("Terraria.Main");
 			Type playerType = AccessTools.TypeByName("Terraria.Player");
 			Type projectileType = AccessTools.TypeByName("Terraria.Projectile");
+			Type itemType = AccessTools.TypeByName("Terraria.Item");
 			Type deathReasonType = AccessTools.TypeByName("Terraria.DataStructures.PlayerDeathReason");
-			if (mainType == null || playerType == null || projectileType == null || deathReasonType == null)
+			if (mainType == null || playerType == null || projectileType == null
+				|| itemType == null || deathReasonType == null)
 			{
 				_log.Warn("Zaza Watch could not resolve Terraria runtime types; monitoring is unavailable.");
 				return;
@@ -159,6 +169,9 @@ namespace ZazaWatch
 			_projectileActiveField = AccessTools.Field(projectileType, "active");
 			_maxMinionsField = AccessTools.Field(playerType, "maxMinions");
 			_nameField = AccessTools.Field(playerType, "name");
+			_inventoryField = AccessTools.Field(playerType, "inventory");
+			_itemTypeField = AccessTools.Field(itemType, "type");
+			_itemStackField = AccessTools.Field(itemType, "stack");
 			_ownerField = AccessTools.Field(projectileType, "owner");
 			_minionSlotsField = AccessTools.Field(projectileType, "minionSlots");
 			_lifeField = AccessTools.Field(playerType, "statLife");
@@ -166,6 +179,7 @@ namespace ZazaWatch
 			if (_playersField == null || _projectilesField == null || _localPlayerField == null
 				|| _activeField == null || _projectileActiveField == null
 				|| _maxMinionsField == null || _nameField == null
+				|| _inventoryField == null || _itemTypeField == null || _itemStackField == null
 				|| _ownerField == null || _minionSlotsField == null || _lifeField == null)
 			{
 				_log.Warn("Zaza Watch could not resolve required Terraria fields; monitoring is unavailable.");
@@ -290,6 +304,7 @@ namespace ZazaWatch
 			RemoveDisconnectedPlayers(activePlayers);
 			if (!checkMinions)
 			{
+				ScanLocalInventory(players, reportChanges: false);
 				return;
 			}
 
@@ -316,6 +331,96 @@ namespace ZazaWatch
 				}
 			}
 
+			ScanLocalInventory(players, reportChanges: true);
+		}
+
+		private void ScanLocalInventory(Array players, bool reportChanges)
+		{
+			int localPlayerIndex = (int)_localPlayerField.GetValue(null);
+			if (localPlayerIndex < 0 || localPlayerIndex >= players.Length)
+			{
+				ResetInventoryBaseline();
+				return;
+			}
+
+			object player = players.GetValue(localPlayerIndex);
+			if (player == null || !(bool)_activeField.GetValue(player))
+			{
+				ResetInventoryBaseline();
+				return;
+			}
+
+			Array inventory = _inventoryField.GetValue(player) as Array;
+			if (inventory == null)
+			{
+				ResetInventoryBaseline();
+				return;
+			}
+
+			var currentTotals = new Dictionary<int, long>();
+			int slotCount = Math.Min(50, inventory.Length);
+			for (int slot = 0; slot < slotCount; slot++)
+			{
+				object item = inventory.GetValue(slot);
+				if (item == null)
+				{
+					continue;
+				}
+
+				int itemType = (int)_itemTypeField.GetValue(item);
+				int stack = (int)_itemStackField.GetValue(item);
+				if (itemType <= 0 || stack <= 0)
+				{
+					continue;
+				}
+
+				currentTotals.TryGetValue(itemType, out long total);
+				currentTotals[itemType] = total + stack;
+			}
+
+			DateTime now = DateTime.UtcNow;
+			if (_hasInventoryBaseline)
+			{
+				double elapsedSeconds = (now - _lastInventorySampleUtc).TotalSeconds;
+				if (reportChanges && elapsedSeconds > 0)
+				{
+					foreach (KeyValuePair<int, long> current in currentTotals)
+					{
+						_lastInventoryTotals.TryGetValue(current.Key, out long previous);
+						long increase = current.Value - previous;
+						double perSecond = increase / elapsedSeconds;
+						if (increase > 0 && perSecond >= _config.InventoryIncreaseThreshold)
+						{
+							string playerName = _nameField.GetValue(player) as string;
+							if (string.IsNullOrWhiteSpace(playerName))
+							{
+								playerName = $"Player {localPlayerIndex}";
+							}
+
+							RecordObservation(
+								localPlayerIndex,
+								playerName,
+								"Large inventory increase",
+								$"item ID {current.Key} increased by {increase} in {elapsedSeconds:0.0}s ({perSecond:0}/s); this client can only inspect its own inventory");
+						}
+					}
+				}
+			}
+
+			_lastInventoryTotals.Clear();
+			foreach (KeyValuePair<int, long> current in currentTotals)
+			{
+				_lastInventoryTotals.Add(current.Key, current.Value);
+			}
+			_lastInventorySampleUtc = now;
+			_hasInventoryBaseline = true;
+		}
+
+		private void ResetInventoryBaseline()
+		{
+			_lastInventoryTotals.Clear();
+			_lastInventorySampleUtc = DateTime.MinValue;
+			_hasInventoryBaseline = false;
 		}
 
 		private static void HurtPrefix(object __instance, object[] __args, MethodBase __originalMethod, ref int __state)
@@ -564,6 +669,7 @@ namespace ZazaWatch
 			{
 				layout.SectionHeader("Client-side monitor");
 				layout.Label("Checks remote minion projectile slots once per second.");
+				layout.Label("Checks your main inventory for increases of 1000+ items per second.");
 				layout.Label("High PvP damage is measured on this client when you are hit.");
 				layout.Label("Observations are hints, not proof of cheating.");
 				if (layout.Toggle("Enable monitoring", _config.Enabled))
@@ -573,6 +679,7 @@ namespace ZazaWatch
 				}
 				layout.Label($"Damage alert threshold: {_config.DamageThreshold}");
 				layout.Label($"Minion slot allowance: +{_config.MinionSlotAllowance}");
+				layout.Label($"Inventory increase threshold: {_config.InventoryIncreaseThreshold}/s (local inventory only)");
 				layout.Label("One alert per player stays here until they leave.");
 			}
 			else
