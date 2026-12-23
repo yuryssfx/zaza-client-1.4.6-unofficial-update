@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>ZazaWatch</AssemblyName>
+    <RootNamespace>ZazaWatch</RootNamespace>
+    <OutputType>Library</OutputType>
+    <LangVersion>latest</LangVersion>
+    <OutputPath>..\..\build\plugins\zaza-watch\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <TerrariaModderDir Condition="'$(TerrariaModderDir)' == ''">$(MSBuildThisFileDirectory)..\..\TerrariaModder</TerrariaModderDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="TerrariaModder.Core">
+      <HintPath>$(TerrariaModderDir)\core\TerrariaModder.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(TerrariaModderDir)\core\deps\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <None Update="manifest.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
