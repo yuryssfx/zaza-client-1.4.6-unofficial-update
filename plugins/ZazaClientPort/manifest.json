@@ -1,0 +1,18 @@
+{
+  "id": "zaza-client-port",
+  "name": "Zaza Client Port",
+  "version": "0.1.0",
+  "framework_version": ">=0.4.0",
+  "author": "yuryssfx",
+  "description": "Source-first TerrariaModder reimplementation of selected Zaza client features.",
+  "entry_dll": "ZazaClientPort.dll",
+  "keybinds": [
+    {
+      "id": "toggle-panel",
+      "label": "Toggle Zaza Client Panel",
+      "description": "Open or close the Zaza client panel",
+      "default": "F7"
+    }
+  ],
+  "multiplayer": "client-only"
+}
