@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using TerrariaModder.Core;
 using TerrariaModder.Core.Events;
@@ -19,6 +20,8 @@ namespace ZazaFull
 
 		private readonly DraggablePanel _panel =
 			new DraggablePanel("zaza-full", "Zaza Client", 460, 430);
+		private readonly DraggablePanel _inspectorPanel =
+			new DraggablePanel("zaza-player-inspector", "Player Inspector", 420, 500);
 
 		private ILogger _log;
 		private Config _config;
@@ -29,6 +32,7 @@ namespace ZazaFull
 		private Type _projectileType;
 		private Type _itemType;
 		private Type _tileType;
+		private Type _uiCharacterType;
 		private FieldInfo _playerArray;
 		private FieldInfo _npcArray;
 		private FieldInfo _projectileArray;
@@ -57,6 +61,9 @@ namespace ZazaFull
 		private FieldInfo _creativeGodMode;
 		private FieldInfo _difficulty;
 		private FieldInfo _noFallDmg;
+		private FieldInfo _armor;
+		private FieldInfo _inventory;
+		private FieldInfo _itemAnimation;
 		private FieldInfo _hostile;
 		private FieldInfo _friendly;
 		private FieldInfo _dontTakeDamage;
@@ -78,8 +85,13 @@ namespace ZazaFull
 		private FieldInfo _tileFrameY;
 		private FieldInfo _tileLiquid;
 		private FieldInfo _mapField;
+		private FieldInfo _mainSpriteBatch;
+		private FieldInfo _previewPlayerField;
 		private MethodInfo _mapUpdate;
 		private MethodInfo _mapUpdateLighting;
+		private MethodInfo _previewUpdate;
+		private MethodInfo _previewRecalculate;
+		private MethodInfo _previewDraw;
 		private MethodInfo _netMessageSendData;
 		private MethodInfo _npcStrike;
 		private MethodInfo _npcNewNpc;
@@ -91,6 +103,12 @@ namespace ZazaFull
 		private int _originalMaxMinions = -1;
 		private bool _runtimeReady;
 		private bool _fieldFailureLogged;
+		private int _selectedPlayerIndex = -1;
+		private int _previewPlayerIndex = -1;
+		private int _previewRefreshTicks;
+		private object _playerPreview;
+		private object _previewGameTime;
+		private bool _previewFailureLogged;
 
 		public override void Initialize(ModContext context)
 		{
@@ -98,15 +116,18 @@ namespace ZazaFull
 			_log = context.Logger;
 			_config = context.GetConfig<Config>();
 			_panel.RegisterDrawCallback(DrawPanel);
+			_inspectorPanel.RegisterDrawCallback(DrawInspectorPanel);
 			context.RegisterKeybind("toggle-panel", "Toggle Zaza Panel", "Open separate Zaza panel", "F7", _panel.Toggle);
 			context.RegisterKeybind("teleport-mouse", "Teleport to Mouse", "Teleport to current MouseWorld", "F", TeleportMouse);
 			context.RegisterKeybind("spawn", "Teleport to Spawn", "Teleport to world spawn", "Oem1", TeleportSpawn);
+			context.RegisterKeybind("toggle-player-inspector", "Toggle Player Inspector", "Open the player inspector", "F8", _inspectorPanel.Toggle);
 			FrameEvents.OnPostUpdate += OnPostUpdate;
 			_log.Info("Zaza Full initialized.");
 		}
 
 		public void OnContentReady(ModContext context)
 		{
+			_harmony = new Harmony("com.yuryssfx.zazafull");
 			ResolveRuntime();
 			InstallChatPatches();
 		}
@@ -115,6 +136,7 @@ namespace ZazaFull
 		{
 			FrameEvents.OnPostUpdate -= OnPostUpdate;
 			_panel.UnregisterDrawCallback();
+			_inspectorPanel.UnregisterDrawCallback();
 			RestoreTemporaryPlayerValues();
 			_harmony?.UnpatchAll("com.yuryssfx.zazafull");
 			_instance = null;
@@ -132,6 +154,9 @@ namespace ZazaFull
 		public void OnWorldUnload()
 		{
 			RestoreTemporaryPlayerValues();
+			_selectedPlayerIndex = -1;
+			_previewPlayerIndex = -1;
+			_playerPreview = null;
 		}
 
 		private void ResolveRuntime()
@@ -160,6 +185,7 @@ namespace ZazaFull
 			_spawnTileX = AccessTools.Field(_mainType, "spawnTileX");
 			_spawnTileY = AccessTools.Field(_mainType, "spawnTileY");
 			_mapField = AccessTools.Field(_mainType, "Map");
+			_mainSpriteBatch = AccessTools.Field(_mainType, "spriteBatch");
 
 			_active = AccessTools.Field(_playerType, "active");
 			_name = AccessTools.Field(_playerType, "name");
@@ -170,6 +196,22 @@ namespace ZazaFull
 			_statLifeMax = AccessTools.Field(_playerType, "statLifeMax2");
 			_statMana = AccessTools.Field(_playerType, "statMana");
 			_statManaMax = AccessTools.Field(_playerType, "statManaMax2");
+			_armor = AccessTools.Field(_playerType, "armor");
+			_inventory = AccessTools.Field(_playerType, "inventory");
+			_itemAnimation = AccessTools.Field(_playerType, "itemAnimation");
+			_uiCharacterType = AccessTools.TypeByName("Terraria.GameContent.UI.Elements.UICharacter");
+			if (_uiCharacterType != null)
+			{
+				_previewPlayerField = AccessTools.Field(_uiCharacterType, "_player");
+				_previewUpdate = AccessTools.Method(_uiCharacterType, "Update");
+				_previewRecalculate = AccessTools.Method(_uiCharacterType, "Recalculate");
+				_previewDraw = AccessTools.Method(_uiCharacterType, "Draw");
+				ParameterInfo[] updateParameters = _previewUpdate?.GetParameters();
+				if (updateParameters != null && updateParameters.Length == 1)
+				{
+					_previewGameTime = Activator.CreateInstance(updateParameters[0].ParameterType);
+				}
+			}
 			_dead = AccessTools.Field(_playerType, "dead");
 			_respawnTimer = AccessTools.Field(_playerType, "respawnTimer");
 			_maxMinions = AccessTools.Field(_playerType, "maxMinions");
@@ -214,16 +256,110 @@ namespace ZazaFull
 				_tileLiquid = AccessTools.Field(_tileType, "liquid");
 			}
 
-			_netMessageSendData = AccessTools.Method(_mainType, "NetMessage.SendData");
+			Type netMessageType = AccessTools.TypeByName("Terraria.NetMessage");
+			_netMessageSendData = AccessTools.Method(netMessageType, "SendData");
 			_npcStrike = AccessTools.Method(_npcType, "StrikeNPC");
 			_npcNewNpc = AccessTools.Method(_mainType, "NPC.NewNPC");
 			_runtimeReady = _playerArray != null && _localPlayerIndex != null && _position != null;
+			InstallPlayerHurtPatch();
+			InstallFullBrightPatches();
+		}
+
+		private void InstallFullBrightPatches()
+		{
+			Type lightingType = AccessTools.TypeByName("Terraria.Lighting");
+			Type colorType = AccessTools.TypeByName("Microsoft.Xna.Framework.Color");
+			MethodInfo shouldApply = typeof(Mod).GetMethod(nameof(ShouldApplyFullBright), BindingFlags.NonPublic | BindingFlags.Static);
+			MethodInfo whiteGetter = colorType == null ? null : AccessTools.Property(colorType, "White")?.GetMethod;
+			FieldInfo whiteField = colorType == null ? null : AccessTools.Field(colorType, "White");
+			if (lightingType == null || colorType == null || shouldApply == null || (whiteGetter == null && whiteField == null))
+			{
+				return;
+			}
+
+			foreach (MethodInfo target in AccessTools.GetDeclaredMethods(lightingType))
+			{
+				if (target.Name != "GetColor" || target.ReturnType != colorType || !target.IsStatic)
+				{
+					continue;
+				}
+
+				DynamicMethod prefix = new DynamicMethod(
+					"ZazaFullBrightPrefix",
+					typeof(bool),
+					new[] { colorType.MakeByRefType() },
+					typeof(Mod).Module,
+					true);
+				prefix.DefineParameter(1, ParameterAttributes.None, "__result");
+				ILGenerator il = prefix.GetILGenerator();
+				Label runOriginal = il.DefineLabel();
+				il.Emit(OpCodes.Call, shouldApply);
+				il.Emit(OpCodes.Brfalse_S, runOriginal);
+				il.Emit(OpCodes.Ldarg_0);
+				if (whiteGetter != null)
+				{
+					il.Emit(OpCodes.Call, whiteGetter);
+				}
+				else
+				{
+					il.Emit(OpCodes.Ldsfld, whiteField);
+				}
+				il.Emit(OpCodes.Stobj, colorType);
+				il.Emit(OpCodes.Ldc_I4_0);
+				il.Emit(OpCodes.Ret);
+				il.MarkLabel(runOriginal);
+				il.Emit(OpCodes.Ldc_I4_1);
+				il.Emit(OpCodes.Ret);
+				try
+				{
+					_harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+				}
+				catch (Exception ex)
+				{
+					_log.Warn("Could not install full-bright lighting hook: " + ex.Message);
+				}
+			}
+		}
+
+		private static bool ShouldApplyFullBright()
+		{
+			Mod instance = _instance;
+			return instance != null && instance._config.MasterEnabled && instance._config.FullBright;
+		}
+
+		private void InstallPlayerHurtPatch()
+		{
+			MethodInfo prefix = typeof(Mod).GetMethod(nameof(PlayerHurtPrefix), BindingFlags.NonPublic | BindingFlags.Static);
+			if (_playerType == null || prefix == null || _harmony == null)
+			{
+				return;
+			}
+
+			foreach (MethodInfo method in AccessTools.GetDeclaredMethods(_playerType))
+			{
+				if (method.Name == "Hurt")
+				{
+					try
+					{
+						_harmony.Patch(method, prefix: new HarmonyMethod(prefix));
+					}
+					catch (Exception ex)
+					{
+						_log.Warn("Could not protect against damage through Player.Hurt: " + ex.Message);
+					}
+				}
+			}
+		}
+
+		private static bool PlayerHurtPrefix(object __instance)
+		{
+			Mod instance = _instance;
+			return instance == null || !instance._config.MasterEnabled ||
+				!instance._config.GodMode || !ReferenceEquals(__instance, instance.GetLocalPlayer());
 		}
 
 		private void InstallChatPatches()
 		{
-			_harmony = new Harmony("com.yuryssfx.zazafull");
-
 			Type chatHelper = AccessTools.TypeByName("Terraria.Chat.ChatHelper");
 			if (chatHelper != null)
 			{
@@ -258,7 +394,7 @@ namespace ZazaFull
 			string text = ReadStringProperty(message, "Text");
 			if (text != null && text.StartsWith(".", StringComparison.Ordinal))
 			{
-				instance.HandleChat(text);
+				instance.HandleChatSafely(text);
 				TryConsume(message);
 				__runOriginal = false;
 				return false;
@@ -277,7 +413,7 @@ namespace ZazaFull
 			string text = ReadStringProperty(message, "Text");
 			if (text != null && text.StartsWith(".", StringComparison.Ordinal))
 			{
-				instance.HandleChat(text);
+				instance.HandleChatSafely(text);
 				TryConsume(message);
 				__runOriginal = false;
 				return false;
@@ -293,16 +429,29 @@ namespace ZazaFull
 
 		private static void TryConsume(object message)
 		{
-			MethodInfo consume = message.GetType().GetMethod("Consume");
-			consume?.Invoke(message, null);
+			try
+			{
+				MethodInfo consume = message.GetType().GetMethod("Consume");
+				consume?.Invoke(message, null);
+			}
+			catch (Exception ex)
+			{
+				_instance?._log.Warn("Could not mark intercepted chat command as consumed: " + ex.Message);
+			}
 		}
 
 		private void OnPostUpdate()
 		{
-			if (!_runtimeReady || !Game.InWorld)
+			if (!_runtimeReady)
 			{
 				return;
 			}
+			if (!_config.MasterEnabled)
+			{
+				RestoreTemporaryPlayerValues();
+				return;
+			}
+			if (!Game.InWorld) return;
 
 			try
 			{
@@ -314,10 +463,6 @@ namespace ZazaFull
 
 				if (_config.GodMode)
 				{
-					if (_creativeGodMode != null)
-					{
-						_creativeGodMode.SetValue(player, true);
-					}
 					if (_statLife != null && _statLifeMax != null)
 					{
 						int max = (int)_statLifeMax.GetValue(player);
@@ -606,9 +751,15 @@ namespace ZazaFull
 			int centerX = (int)(GetVectorX(position) / 16f);
 			int centerY = (int)(GetVectorY(position) / 16f);
 			int range = 100;
-			for (int x = centerX - range; x <= centerX + range; x++)
+			int maxX = Convert.ToInt32(AccessTools.Property(map.GetType(), "MaxWidth")?.GetValue(map, null), CultureInfo.InvariantCulture);
+			int maxY = Convert.ToInt32(AccessTools.Property(map.GetType(), "MaxHeight")?.GetValue(map, null), CultureInfo.InvariantCulture);
+			int minX = Math.Max(0, centerX - range);
+			int minY = Math.Max(0, centerY - range);
+			int endX = Math.Min(maxX - 1, centerX + range);
+			int endY = Math.Min(maxY - 1, centerY + range);
+			for (int x = minX; x <= endX; x++)
 			{
-				for (int y = centerY - range; y <= centerY + range; y++)
+				for (int y = minY; y <= endY; y++)
 				{
 					object[] args = { x, y, (byte)255 };
 					updateLighting?.Invoke(map, args);
@@ -674,9 +825,8 @@ namespace ZazaFull
 
 		private void TeleportMouse()
 		{
-			if (!_config.MouseTeleport)
+			if (!RequireMasterEnabled())
 			{
-				TryTeleportMouseDirect();
 				return;
 			}
 			TryTeleportMouseDirect();
@@ -690,37 +840,84 @@ namespace ZazaFull
 			{
 				return;
 			}
-			object position = _position.GetValue(player);
-			SetVectorXY(position, GetVectorX(mouseWorld), GetVectorY(mouseWorld));
+			SetPlayerPosition(player, GetVectorX(mouseWorld), GetVectorY(mouseWorld));
 			SendPlayerPosition();
 		}
 
 		private void TeleportSpawn()
 		{
+			if (!RequireMasterEnabled())
+			{
+				return;
+			}
 			object player = GetLocalPlayer();
 			if (player == null || _spawnTileX == null || _spawnTileY == null)
 			{
 				return;
 			}
-			object position = _position.GetValue(player);
-			SetVectorXY(position,
+			SetPlayerPosition(player,
 				Convert.ToSingle(_spawnTileX.GetValue(null), CultureInfo.InvariantCulture) * 16f,
 				Convert.ToSingle(_spawnTileY.GetValue(null), CultureInfo.InvariantCulture) * 16f);
 			SendPlayerPosition();
 		}
 
-		private void SendPlayerPosition()
+		private void SetPlayerPosition(object player, float x, float y)
 		{
-			if (_netMessageSendData == null)
+			if (player == null || _position == null)
 			{
 				return;
+			}
+			object position = _position.GetValue(player);
+			SetVectorXY(position, x, y);
+			_position.SetValue(player, position);
+			_velocity?.SetValue(player, Activator.CreateInstance(_velocity.FieldType));
 		}
+
+		private void SendPlayerPosition()
+		{
+			if (_netMessageSendData == null || _localPlayerIndex == null)
+			{
+				return;
+			}
 			try
 			{
-				_netMessageSendData.Invoke(null, new object[] { 13, -1, -1, null, (int)_localPlayerIndex.GetValue(null) });
+				ParameterInfo[] parameters = _netMessageSendData.GetParameters();
+				object[] args = new object[parameters.Length];
+				for (int i = 0; i < parameters.Length; i++)
+				{
+					args[i] = parameters[i].HasDefaultValue
+						? parameters[i].DefaultValue
+						: parameters[i].ParameterType.IsValueType
+							? Activator.CreateInstance(parameters[i].ParameterType)
+							: null;
+				}
+				if (args.Length < 5)
+				{
+					throw new InvalidOperationException("NetMessage.SendData has an unexpected signature.");
+				}
+				args[0] = 13;
+				args[1] = -1;
+				args[2] = -1;
+				args[3] = null;
+				args[4] = (int)_localPlayerIndex.GetValue(null);
+				_netMessageSendData.Invoke(null, args);
 			}
-			catch
+			catch (Exception ex)
 			{
+				_log.Warn("Could not synchronize player position after teleport: " + ex.Message);
+			}
+		}
+
+		private void HandleChatSafely(string chatText)
+		{
+			try
+			{
+				HandleChat(chatText);
+			}
+			catch (Exception ex)
+			{
+				_log.Warn("Zaza command failed: " + ex.Message);
+				PrintChat("Команда не выполнена: " + ex.Message);
 			}
 		}
 
@@ -732,6 +929,19 @@ namespace ZazaFull
 				return;
 			}
 			string command = args[0].ToLowerInvariant();
+			if (command == "master")
+			{
+				_config.MasterEnabled = !_config.MasterEnabled;
+				if (!_config.MasterEnabled) RestoreTemporaryPlayerValues();
+				_config.Save();
+				PrintChat("Zaza master " + (_config.MasterEnabled ? "enabled" : "disabled"));
+				return;
+			}
+			if (!_config.MasterEnabled && command != "off" && command != "help")
+			{
+				PrintChat("Функции Zaza отключены: включите master toggle в настройках.");
+				return;
+			}
 			switch (command)
 			{
 				case "help":
@@ -742,7 +952,9 @@ namespace ZazaFull
 				case "noclip": ToggleProperty(() => _config.Noclip, v => _config.Noclip = v, "Noclip"); break;
 				case "tpm":
 				case "mousetp":
-				case "gotomouse": ToggleProperty(() => _config.MouseTeleport, v => _config.MouseTeleport = v, "Mouse teleport"); break;
+				case "gotomouse":
+					TeleportMouse();
+					break;
 				case "jm":
 				case "journeymenu": ToggleProperty(() => _config.JourneyMenu, v => _config.JourneyMenu = v, "Journey menu"); break;
 				case "fb":
@@ -751,9 +963,11 @@ namespace ZazaFull
 					PrintChat("Full bright " + (_config.FullBright ? "enabled" : "disabled"));
 					break;
 				case "spawn": TeleportSpawn(); PrintChat("Teleported to world spawn"); break;
-				case "track": ToggleProperty(() => _config.TrackPlayers, v => _config.TrackPlayers = v, "Player tracker"); break;
+				case "track": OpenPlayerInspector(); break;
 				case "maptp":
-				case "mapteleport": ToggleProperty(() => _config.MapTeleport, v => _config.MapTeleport = v, "Map teleport"); break;
+				case "mapteleport":
+					PrintChat("Телепортация кликом по карте пока не поддерживается; используйте .tpm или кнопку Teleport to mouse.");
+					break;
 				case "infmana":
 				case "infinitemana": ToggleProperty(() => _config.InfiniteMana, v => _config.InfiniteMana = v, "Infinite mana"); break;
 				case "instarespawn":
@@ -831,10 +1045,20 @@ namespace ZazaFull
 					SetLocalStealth();
 					break;
 				default:
-					PrintChat("Unknown Zaza command: ." + command);
+					PrintChat("Такой команды нет");
 					break;
 			}
 			_config.Save();
+		}
+
+		private bool RequireMasterEnabled()
+		{
+			if (_config.MasterEnabled)
+			{
+				return true;
+			}
+			PrintChat("Функции Zaza отключены: включите master toggle в настройках.");
+			return false;
 		}
 
 		private void Toggle(ref bool value, string label)
@@ -874,11 +1098,8 @@ namespace ZazaFull
 			_config.ExtendedPlacementRange = false;
 			_config.InfiniteMinions = false;
 			_config.Noclip = false;
-			_config.MouseTeleport = false;
-			_config.MapTeleport = false;
 			_config.FreeCamera = false;
 			_config.RevealMap = false;
-			_config.TrackPlayers = false;
 			_config.AutoKillProjectiles = false;
 			_config.KillAura = false;
 			_config.TileBrush = false;
@@ -892,7 +1113,7 @@ namespace ZazaFull
 
 		private void WipeGroundItems()
 		{
-			if (_itemArray == null)
+			if (!RequireMasterEnabled() || _itemArray == null)
 			{
 				return;
 			}
@@ -916,7 +1137,7 @@ namespace ZazaFull
 
 		private void ButcherVisibleNpcs()
 		{
-			if (_npcArray == null)
+			if (!RequireMasterEnabled() || _npcArray == null)
 			{
 				return;
 			}
@@ -1052,8 +1273,6 @@ namespace ZazaFull
 			else if (_activeTab == 1)
 			{
 				DrawToggle(ref layout, "Noclip", () => _config.Noclip, v => _config.Noclip = v);
-				DrawToggle(ref layout, "Mouse teleport", () => _config.MouseTeleport, v => _config.MouseTeleport = v);
-				DrawToggle(ref layout, "Map teleport", () => _config.MapTeleport, v => _config.MapTeleport = v);
 				DrawToggle(ref layout, "Free camera", () => _config.FreeCamera, v => _config.FreeCamera = v);
 				if (layout.Button("Teleport to world spawn")) TeleportSpawn();
 				if (layout.Button("Teleport to mouse")) TeleportMouse();
@@ -1063,12 +1282,10 @@ namespace ZazaFull
 				DrawToggle(ref layout, "Full bright", () => _config.FullBright, v => _config.FullBright = v);
 				DrawToggle(ref layout, "Journey menu", () => _config.JourneyMenu, v => _config.JourneyMenu = v);
 				DrawToggle(ref layout, "Reveal map", () => _config.RevealMap, v => _config.RevealMap = v);
-				DrawToggle(ref layout, "Track players", () => _config.TrackPlayers, v => _config.TrackPlayers = v);
 				DrawToggle(ref layout, "Auto kill projectiles", () => _config.AutoKillProjectiles, v => _config.AutoKillProjectiles = v);
 				DrawToggle(ref layout, "Kill aura", () => _config.KillAura, v => _config.KillAura = v);
 				if (layout.Button("Wipe ground items")) WipeGroundItems();
 				if (layout.Button("Butcher visible NPCs")) ButcherVisibleNpcs();
-				if (layout.Button("Disable Zaza features")) DisableFeatures();
 			}
 			else if (_activeTab == 3)
 			{
@@ -1097,11 +1314,6 @@ namespace ZazaFull
 
 		private void DrawPlayerList(ref StackLayout layout)
 		{
-			if (!_config.TrackPlayers)
-			{
-				layout.Label("Enable Track Players in the Misc tab.");
-				return;
-			}
 			Array players = _playerArray?.GetValue(null) as Array;
 			if (players == null)
 			{
@@ -1118,9 +1330,15 @@ namespace ZazaFull
 				}
 				string playerName = _name == null ? "Player " + i : _name.GetValue(player) as string;
 				object position = _position?.GetValue(player);
-				if (position != null)
+				string displayName = string.IsNullOrWhiteSpace(playerName) ? "Player " + i : playerName;
+				string coordinates = position == null
+					? "position unavailable"
+					: $"{GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}";
+				layout.Label($"{displayName}: {coordinates}");
+				if (layout.Button("Inspect " + displayName))
 				{
-					layout.Label($"{(string.IsNullOrWhiteSpace(playerName) ? "Player " + i : playerName)}: {GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}");
+					_selectedPlayerIndex = i;
+					_inspectorPanel.Toggle();
 				}
 				shown++;
 			}
@@ -1128,6 +1346,182 @@ namespace ZazaFull
 			{
 				layout.Label("No active players.");
 			}
+		}
+
+		private void OpenPlayerInspector()
+		{
+			Array players = _playerArray?.GetValue(null) as Array;
+			if (players == null)
+			{
+				PrintChat("Player list unavailable.");
+				return;
+			}
+
+			int localIndex = _localPlayerIndex == null ? -1 : (int)_localPlayerIndex.GetValue(null);
+			for (int i = 0; i < players.Length; i++)
+			{
+				object player = players.GetValue(i);
+				if (i != localIndex && player != null && _active != null && (bool)_active.GetValue(player))
+				{
+					_selectedPlayerIndex = i;
+					_inspectorPanel.Toggle();
+					return;
+				}
+			}
+			PrintChat("No other active players.");
+		}
+
+		private void DrawInspectorPanel()
+		{
+			if (!_inspectorPanel.BeginDraw())
+			{
+				return;
+			}
+
+			var layout = new StackLayout(_inspectorPanel.ContentX, _inspectorPanel.ContentY, _inspectorPanel.ContentWidth, 6);
+			Array players = _playerArray?.GetValue(null) as Array;
+			if (players == null || _selectedPlayerIndex < 0 || _selectedPlayerIndex >= players.Length)
+			{
+				layout.Label("Select a player from the Players tab.");
+				_inspectorPanel.EndDraw();
+				return;
+			}
+
+			object player = players.GetValue(_selectedPlayerIndex);
+			if (player == null || _active == null || !(bool)_active.GetValue(player))
+			{
+				layout.Label("Selected player is no longer active.");
+				_inspectorPanel.EndDraw();
+				return;
+			}
+
+			string name = _name?.GetValue(player) as string;
+			layout.SectionHeader(string.IsNullOrWhiteSpace(name) ? "Player " + _selectedPlayerIndex : name);
+			DrawPlayerPreview(player,
+				_inspectorPanel.ContentX + _inspectorPanel.ContentWidth - 72f,
+				_inspectorPanel.ContentY + 8f);
+			object position = _position?.GetValue(player);
+			object velocity = _velocity?.GetValue(player);
+			layout.Label(position == null ? "Position unavailable" :
+				$"Position: {GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}");
+			layout.Label("Health: " + ReadIntField(_statLife, player) + " / " + ReadIntField(_statLifeMax, player));
+			layout.Label("Mana: " + ReadIntField(_statMana, player) + " / " + ReadIntField(_statManaMax, player));
+			layout.Label("Activity: " + DescribePlayerActivity(velocity, ReadIntField(_itemAnimation, player)));
+			layout.SectionHeader("Equipment");
+			DrawItemSlots(ref layout, _armor?.GetValue(player) as Array, 0, 10);
+			layout.SectionHeader("Inventory");
+			DrawItemSlots(ref layout, _inventory?.GetValue(player) as Array, 0, 10);
+			_inspectorPanel.EndDraw();
+		}
+
+		private void DrawPlayerPreview(object player, float x, float y)
+		{
+			if (_uiCharacterType == null || _mainSpriteBatch == null || _previewDraw == null)
+			{
+				return;
+			}
+
+			try
+			{
+				if (_playerPreview == null || _previewPlayerIndex != _selectedPlayerIndex)
+				{
+					ConstructorInfo constructor = _uiCharacterType.GetConstructor(new[]
+					{
+						_playerType, typeof(bool), typeof(bool), typeof(float), typeof(bool)
+					});
+					if (constructor == null)
+					{
+						return;
+					}
+					_playerPreview = constructor.Invoke(new object[] { player, true, true, 1f, true });
+					_previewPlayerIndex = _selectedPlayerIndex;
+					_previewRefreshTicks = 0;
+				}
+				else if (++_previewRefreshTicks % 4 == 0 && _previewPlayerField != null)
+				{
+					MethodInfo clone = AccessTools.Method(_playerType, "SerializedClone");
+					if (clone != null)
+					{
+						_previewPlayerField.SetValue(_playerPreview, clone.Invoke(player, null));
+					}
+				}
+
+				SetPreviewDimension("Left", x);
+				SetPreviewDimension("Top", y);
+				SetPreviewDimension("Width", 64f);
+				SetPreviewDimension("Height", 64f);
+				_previewUpdate?.Invoke(_playerPreview, new[] { _previewGameTime });
+				_previewRecalculate?.Invoke(_playerPreview, null);
+				object spriteBatch = _mainSpriteBatch.GetValue(null);
+				if (spriteBatch != null)
+				{
+					_previewDraw.Invoke(_playerPreview, new[] { spriteBatch });
+				}
+			}
+			catch (Exception ex)
+			{
+				_playerPreview = null;
+				if (!_previewFailureLogged)
+				{
+					_previewFailureLogged = true;
+					_log.Warn("Player preview rendering is unavailable: " + ex.Message);
+				}
+			}
+		}
+
+		private void SetPreviewDimension(string fieldName, float pixels)
+		{
+			FieldInfo field = AccessTools.Field(_uiCharacterType, fieldName);
+			if (field == null)
+			{
+				return;
+			}
+			object dimension = field.GetValue(_playerPreview);
+			MethodInfo set = AccessTools.Method(field.FieldType, "Set", new[] { typeof(float), typeof(float) });
+			set?.Invoke(dimension, new object[] { pixels, 0f });
+			field.SetValue(_playerPreview, dimension);
+		}
+
+		private void DrawItemSlots(ref StackLayout layout, Array items, int start, int count)
+		{
+			if (items == null)
+			{
+				layout.Label("Unavailable");
+				return;
+			}
+			int end = Math.Min(items.Length, start + count);
+			for (int i = start; i < end; i++)
+			{
+				object item = items.GetValue(i);
+				if (item == null)
+				{
+					continue;
+				}
+				int type = ReadIntField(_itemTypeId, item);
+				int stack = ReadIntField(_itemStack, item);
+				if (type > 0 && stack > 0)
+				{
+					layout.Label($"Slot {i + 1}: item {type} x{stack}");
+				}
+			}
+		}
+
+		private static int ReadIntField(FieldInfo field, object instance)
+		{
+			return field == null || instance == null ? 0 : Convert.ToInt32(field.GetValue(instance), CultureInfo.InvariantCulture);
+		}
+
+		private static string DescribePlayerActivity(object velocity, int itemAnimation)
+		{
+			if (itemAnimation > 0)
+			{
+				return "using item";
+			}
+			if (velocity != null && Math.Abs(GetVectorY(velocity)) > 0.1f)
+			{
+				return GetVectorY(velocity) < 0 ? "jumping / falling" : "airborne";
+			}
+			return velocity != null && Math.Abs(GetVectorX(velocity)) > 0.1f ? "walking" : "standing";
 		}
 
 		private object GetLocalPlayer()

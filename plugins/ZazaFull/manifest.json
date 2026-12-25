@@ -1,7 +1,7 @@
 {
   "id": "zaza-full",
   "name": "Zaza Full",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "framework_version": ">=0.4.0",
   "author": "yuryssfx",
   "description": "Separate Zaza-style panel and chat commands for Terraria 1.4.6.1.",
@@ -18,6 +18,12 @@
       "label": "Teleport to Mouse",
       "description": "Teleport local player to the world mouse position",
       "default": "F"
+    },
+    {
+      "id": "toggle-player-inspector",
+      "label": "Toggle Player Inspector",
+      "description": "Open the separate player inspector window",
+      "default": "F8"
     }
   ],
   "multiplayer": "optional"
