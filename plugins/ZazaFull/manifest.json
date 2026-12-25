@@ -1,0 +1,24 @@
+{
+  "id": "zaza-full",
+  "name": "Zaza Full",
+  "version": "0.1.0",
+  "framework_version": ">=0.4.0",
+  "author": "yuryssfx",
+  "description": "Separate Zaza-style panel and chat commands for Terraria 1.4.6.1.",
+  "entry_dll": "ZazaFull.dll",
+  "keybinds": [
+    {
+      "id": "toggle-panel",
+      "label": "Toggle Zaza Panel",
+      "description": "Open the separate Zaza-style panel",
+      "default": "F7"
+    },
+    {
+      "id": "teleport-mouse",
+      "label": "Teleport to Mouse",
+      "description": "Teleport local player to the world mouse position",
+      "default": "F"
+    }
+  ],
+  "multiplayer": "optional"
+}
