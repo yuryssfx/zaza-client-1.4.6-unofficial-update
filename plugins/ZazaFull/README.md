@@ -12,8 +12,10 @@ animated Terraria character preview, equipment/dye slots, coins, ammo, and the
 full 50-slot inventory. Right-click an item to duplicate it to your character;
 hovering uses Terraria's item-slot tooltip.
 The mouse-teleport hotkey and button can be enabled or disabled in the F7
-Travel tab. Inspector item slots use a fixed Terraria UI scale; preview clones
-refresh less often to avoid per-frame serialization stalls.
+Travel tab. Teleport-to-mouse is ignored while the fullscreen map, chat, or
+main menu is open, and positions outside the world are rejected. Inspector
+item slots use a fixed Terraria UI scale; the animated preview uses a cached
+player clone and Terraria's player renderer without changing SpriteBatch state.
 Teleport-to-mouse is available with F or `.tpm`; spawn teleport is available
 with its configured keybind or `.spawn`. Map-click teleport is not implemented
 and reports that limitation instead of setting an inactive toggle. `.off` disables the feature

@@ -32,7 +32,7 @@ namespace ZazaFull
 		private Type _projectileType;
 		private Type _itemType;
 		private Type _tileType;
-		private Type _uiCharacterType;
+		private Type _playerRendererType;
 		private FieldInfo _playerArray;
 		private FieldInfo _npcArray;
 		private FieldInfo _projectileArray;
@@ -82,6 +82,9 @@ namespace ZazaFull
 		private FieldInfo _playerHeight;
 		private FieldInfo _screenPosition;
 		private FieldInfo _inventoryScale;
+		private FieldInfo _mapFullscreen;
+		private FieldInfo _gameMenu;
+		private FieldInfo _drawingPlayerChat;
 		private FieldInfo _friendly;
 		private FieldInfo _dontTakeDamage;
 		private FieldInfo _npcLife;
@@ -104,11 +107,16 @@ namespace ZazaFull
 		private FieldInfo _tileLiquid;
 		private FieldInfo _mapField;
 		private FieldInfo _mainSpriteBatch;
-		private FieldInfo _previewPlayerField;
+		private FieldInfo _playerRenderer;
+		private FieldInfo _camera;
+		private FieldInfo _previewVelocity;
+		private FieldInfo _previewDirection;
+		private FieldInfo _previewItemAnimation;
+		private FieldInfo _previewItemTime;
+		private FieldInfo _previewSelectedItem;
 		private MethodInfo _mapUpdate;
 		private MethodInfo _mapUpdateLighting;
 		private MethodInfo _previewUpdate;
-		private MethodInfo _previewRecalculate;
 		private MethodInfo _previewDraw;
 		private MethodInfo _netMessageSendData;
 		private MethodInfo _npcStrike;
@@ -125,11 +133,8 @@ namespace ZazaFull
 		private int _previewPlayerIndex = -1;
 		private int _previewRefreshTicks;
 		private object _playerPreview;
-		private object _previewGameTime;
 		private object _whiteColor;
 		private readonly Dictionary<long, object> _slotPositions = new Dictionary<long, object>();
-		private float _previewLastX = float.NaN;
-		private float _previewLastY = float.NaN;
 		private int _inspectorFrame;
 		private bool _previewFailureLogged;
 		private bool _inspectorFailureLogged;
@@ -155,6 +160,7 @@ namespace ZazaFull
 			_config = context.GetConfig<Config>();
 			_panel.RegisterDrawCallback(DrawPanel);
 			_inspectorPanel.RegisterDrawCallback(DrawInspectorPanel);
+			_inspectorPanel.OnClose = OnInspectorClosed;
 			context.RegisterKeybind("toggle-panel", "Toggle Zaza Panel", "Open separate Zaza panel", "F7", _panel.Toggle);
 			context.RegisterKeybind("teleport-mouse", "Teleport to Mouse", "Teleport to current MouseWorld", "F", TeleportMouse);
 			context.RegisterKeybind("spawn", "Teleport to Spawn", "Teleport to world spawn", "Oem1", TeleportSpawn);
@@ -239,6 +245,13 @@ namespace ZazaFull
 			_mainInstance = AccessTools.Field(_mainType, "instance");
 			_screenPosition = AccessTools.Field(_mainType, "screenPosition");
 			_inventoryScale = AccessTools.Field(_mainType, "inventoryScale");
+			_mapFullscreen = AccessTools.Field(_mainType, "mapFullscreen");
+			_gameMenu = AccessTools.Field(_mainType, "gameMenu");
+			_drawingPlayerChat = AccessTools.Field(_mainType, "drawingPlayerChat");
+			_playerRenderer = AccessTools.Field(_mainType, "PlayerRenderer");
+			_camera = AccessTools.Field(_mainType, "Camera");
+			_playerRendererType = _playerRenderer == null ? null : _playerRenderer.FieldType;
+			_previewDraw = _playerRendererType == null ? null : FindMethod(_playerRendererType, "DrawPlayer", 7);
 			_itemSlotType = AccessTools.TypeByName("Terraria.UI.ItemSlot");
 			_itemSlotDraw = FindMethod(_itemSlotType, "Draw", 6);
 			_itemSlotMouseHover = FindMethod(_itemSlotType, "MouseHover", 3);
@@ -260,19 +273,12 @@ namespace ZazaFull
 			_itemAnimation = AccessTools.Field(_playerType, "itemAnimation");
 			_statDefense = AccessTools.Field(_playerType, "statDefense");
 			_playerHostile = AccessTools.Field(_playerType, "hostile");
-			_uiCharacterType = AccessTools.TypeByName("Terraria.GameContent.UI.Elements.UICharacter");
-			if (_uiCharacterType != null)
-			{
-				_previewPlayerField = AccessTools.Field(_uiCharacterType, "_player");
-				_previewUpdate = AccessTools.Method(_uiCharacterType, "Update");
-				_previewRecalculate = AccessTools.Method(_uiCharacterType, "Recalculate");
-				_previewDraw = AccessTools.Method(_uiCharacterType, "Draw");
-				ParameterInfo[] updateParameters = _previewUpdate?.GetParameters();
-				if (updateParameters != null && updateParameters.Length == 1)
-				{
-					_previewGameTime = Activator.CreateInstance(updateParameters[0].ParameterType);
-				}
-			}
+			_previewUpdate = AccessTools.Method(_playerType, "PlayerFrame");
+			_previewVelocity = AccessTools.Field(_playerType, "velocity");
+			_previewDirection = AccessTools.Field(_playerType, "direction");
+			_previewItemAnimation = AccessTools.Field(_playerType, "itemAnimation");
+			_previewItemTime = AccessTools.Field(_playerType, "itemTime");
+			_previewSelectedItem = AccessTools.Field(_playerType, "selectedItem");
 			_dead = AccessTools.Field(_playerType, "dead");
 			_respawnTimer = AccessTools.Field(_playerType, "respawnTimer");
 			_maxMinions = AccessTools.Field(_playerType, "maxMinions");
@@ -937,22 +943,50 @@ namespace ZazaFull
 
 		private void TeleportMouse()
 		{
-			if (!RequireMasterEnabled() || !_config.MouseTeleport)
+			if (!RequireMasterEnabled() || !_config.MouseTeleport || !CanTeleportToMouse())
 			{
 				return;
 			}
 			TryTeleportMouseDirect();
 		}
 
+		private bool CanTeleportToMouse()
+		{
+			if (!Game.InWorld || _mainType == null ||
+				(_mapFullscreen != null && (bool)_mapFullscreen.GetValue(null)) ||
+				(_gameMenu != null && (bool)_gameMenu.GetValue(null)) ||
+				(_drawingPlayerChat != null && (bool)_drawingPlayerChat.GetValue(null)))
+			{
+				return false;
+			}
+			return true;
+		}
+
 		private void TryTeleportMouseDirect()
 		{
+			if (!CanTeleportToMouse())
+			{
+				return;
+			}
 			object player = GetLocalPlayer();
 			object mouseWorld = GetProperty(_mainType, "MouseWorld");
 			if (player == null || mouseWorld == null || _position == null)
 			{
 				return;
 			}
-			SetPlayerPosition(player, GetVectorX(mouseWorld), GetVectorY(mouseWorld));
+			float x = GetVectorX(mouseWorld);
+			float y = GetVectorY(mouseWorld);
+			if (float.IsNaN(x) || float.IsInfinity(x) || float.IsNaN(y) || float.IsInfinity(y))
+			{
+				return;
+			}
+			Type worldGen = AccessTools.TypeByName("Terraria.WorldGen");
+			MethodInfo inWorld = AccessTools.Method(worldGen, "InWorld", new[] { typeof(int), typeof(int), typeof(int) });
+			if (inWorld != null && !(bool)inWorld.Invoke(null, new object[] { (int)(x / 16f), (int)(y / 16f), 10 }))
+			{
+				return;
+			}
+			SetPlayerPosition(player, x, y);
 			SendPlayerPosition();
 		}
 
@@ -1429,6 +1463,13 @@ namespace ZazaFull
 		{
 			_showInspectorDetails = false;
 			_inspectorPanel.Toggle();
+		}
+
+		private void OnInspectorClosed()
+		{
+			_playerPreview = null;
+			_previewPlayerIndex = -1;
+			_spectatedPlayerIndex = -1;
 		}
 
 		private void DrawInspectorPanel()
@@ -1975,7 +2016,7 @@ namespace ZazaFull
 
 		private void DrawPlayerPreview(object player, float x, float y)
 		{
-			if (_uiCharacterType == null || _mainSpriteBatch == null || _previewDraw == null)
+			if (_playerRenderer == null || _previewDraw == null || _camera == null || _screenPosition == null)
 			{
 				return;
 			}
@@ -1984,45 +2025,44 @@ namespace ZazaFull
 			{
 				if (_playerPreview == null || _previewPlayerIndex != _selectedPlayerIndex)
 				{
-					ConstructorInfo constructor = _uiCharacterType.GetConstructor(new[]
-					{
-						_playerType, typeof(bool), typeof(bool), typeof(float), typeof(bool)
-					});
-					if (constructor == null)
+					MethodInfo clone = AccessTools.Method(_playerType, "Clone");
+					if (clone == null)
 					{
 						return;
 					}
-					_playerPreview = constructor.Invoke(new object[] { player, true, true, 1f, true });
+					_playerPreview = clone.Invoke(player, null);
+					DetachPreviewItems(_playerPreview);
+					if (_dead != null) _dead.SetValue(_playerPreview, false);
+					_previewUpdate?.Invoke(_playerPreview, null);
 					_previewPlayerIndex = _selectedPlayerIndex;
 					_previewRefreshTicks = 0;
 				}
-				else if (++_previewRefreshTicks % 30 == 0 && _previewPlayerField != null)
+
+				if (++_previewRefreshTicks % 5 == 0)
 				{
-					MethodInfo clone = AccessTools.Method(_playerType, "SerializedClone");
-					if (clone != null)
-					{
-						_previewPlayerField.SetValue(_playerPreview, clone.Invoke(player, null));
-					}
+					if (_previewVelocity != null) _previewVelocity.SetValue(_playerPreview, _previewVelocity.GetValue(player));
+					if (_previewDirection != null) _previewDirection.SetValue(_playerPreview, _previewDirection.GetValue(player));
+					if (_previewItemAnimation != null) _previewItemAnimation.SetValue(_playerPreview, _previewItemAnimation.GetValue(player));
+					if (_previewItemTime != null) _previewItemTime.SetValue(_playerPreview, _previewItemTime.GetValue(player));
+					if (_previewSelectedItem != null) _previewSelectedItem.SetValue(_playerPreview, _previewSelectedItem.GetValue(player));
+					_previewUpdate?.Invoke(_playerPreview, null);
 				}
 
-				SetPreviewDimension("Left", x);
-				SetPreviewDimension("Top", y);
-				if (_previewLastX != x || _previewLastY != y)
+				float playerWidth = _playerWidth == null ? 20f :
+					Convert.ToSingle(_playerWidth.GetValue(_playerPreview), CultureInfo.InvariantCulture);
+				float playerHeight = _playerHeight == null ? 40f :
+					Convert.ToSingle(_playerHeight.GetValue(_playerPreview), CultureInfo.InvariantCulture);
+				object screenPosition = _screenPosition.GetValue(null);
+				object drawPosition = CreateXnaVector2(
+					GetVectorX(screenPosition) + x + 32f - playerWidth * 0.5f,
+					GetVectorY(screenPosition) + y + 32f - playerHeight * 0.5f);
+				object camera = _camera.GetValue(null);
+				object renderer = _playerRenderer.GetValue(null);
+				if (renderer != null && camera != null)
 				{
-					SetPreviewDimension("Width", 64f);
-					SetPreviewDimension("Height", 64f);
-					_previewRecalculate?.Invoke(_playerPreview, null);
-					_previewLastX = x;
-					_previewLastY = y;
-				}
-				if (_inspectorFrame % 10 == 0)
-				{
-					_previewUpdate?.Invoke(_playerPreview, new[] { _previewGameTime });
-				}
-				object spriteBatch = _mainSpriteBatch.GetValue(null);
-				if (spriteBatch != null)
-				{
-					_previewDraw.Invoke(_playerPreview, new[] { spriteBatch });
+					object zero = Activator.CreateInstance(drawPosition.GetType());
+					_previewDraw.Invoke(renderer, new[] { camera, _playerPreview, drawPosition,
+						(object)0f, zero, 0f, 1f });
 				}
 			}
 			catch (Exception ex)
@@ -2036,17 +2076,14 @@ namespace ZazaFull
 			}
 		}
 
-		private void SetPreviewDimension(string fieldName, float pixels)
+		private void DetachPreviewItems(object previewPlayer)
 		{
-			FieldInfo field = AccessTools.Field(_uiCharacterType, fieldName);
-			if (field == null)
+			foreach (FieldInfo field in new[] { _inventory, _armor, _dye, _miscEquips, _miscDyes })
 			{
-				return;
+				if (field == null) continue;
+				Array items = field.GetValue(previewPlayer) as Array;
+				if (items != null) field.SetValue(previewPlayer, CloneItemArray(items));
 			}
-			object dimension = field.GetValue(_playerPreview);
-			MethodInfo set = AccessTools.Method(field.FieldType, "Set", new[] { typeof(float), typeof(float) });
-			set?.Invoke(dimension, new object[] { pixels, 0f });
-			field.SetValue(_playerPreview, dimension);
 		}
 
 		private static int ReadIntField(FieldInfo field, object instance)
