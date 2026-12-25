@@ -15,13 +15,13 @@ namespace ZazaFull
 {
 	public sealed class Mod : ModBase, IModLifecycle
 	{
-		private static readonly string[] Tabs = { "Player", "Travel", "Misc", "Builder", "Players" };
+		private static readonly string[] Tabs = { "Player", "Travel", "Misc", "Builder" };
 		private static Mod _instance;
 
 		private readonly DraggablePanel _panel =
 			new DraggablePanel("zaza-full", "Zaza Client", 460, 430);
 		private readonly DraggablePanel _inspectorPanel =
-			new DraggablePanel("zaza-player-inspector", "Player Inspector", 420, 500);
+			new DraggablePanel("zaza-player-inspector", "Player Inspector", 1020, 760);
 
 		private ILogger _log;
 		private Config _config;
@@ -64,7 +64,23 @@ namespace ZazaFull
 		private FieldInfo _armor;
 		private FieldInfo _inventory;
 		private FieldInfo _itemAnimation;
-		private FieldInfo _hostile;
+		private FieldInfo _statDefense;
+		private FieldInfo _playerHostile;
+		private FieldInfo _dye;
+		private FieldInfo _miscEquips;
+		private FieldInfo _miscDyes;
+		private FieldInfo _mouseRight;
+		private FieldInfo _mouseRightRelease;
+		private FieldInfo _mouseX;
+		private FieldInfo _mouseY;
+		private FieldInfo _screenWidth;
+		private FieldInfo _screenHeight;
+		private FieldInfo _mouseInterface;
+		private FieldInfo _mainHoverItem;
+		private FieldInfo _mainInstance;
+		private FieldInfo _playerWidth;
+		private FieldInfo _playerHeight;
+		private FieldInfo _screenPosition;
 		private FieldInfo _friendly;
 		private FieldInfo _dontTakeDamage;
 		private FieldInfo _npcLife;
@@ -77,6 +93,7 @@ namespace ZazaFull
 		private FieldInfo _projectileActive;
 		private FieldInfo _itemTypeId;
 		private FieldInfo _itemStack;
+		private FieldInfo _itemRarity;
 		private FieldInfo _itemPosition;
 		private FieldInfo _itemActive;
 		private FieldInfo _tileTypeId;
@@ -109,6 +126,20 @@ namespace ZazaFull
 		private object _playerPreview;
 		private object _previewGameTime;
 		private bool _previewFailureLogged;
+		private bool _inspectorFailureLogged;
+		private bool _showInspectorDetails;
+		private int _playerListPage;
+		private int[] _activePlayers = new int[0];
+		private MethodInfo _itemSlotDraw;
+		private MethodInfo _itemSlotMouseHover;
+		private MethodInfo _itemQuickSpawn;
+		private MethodInfo _itemClone;
+		private MethodInfo _mainMouseText;
+		private Type _itemSlotType;
+		private object _localInventoryBackup;
+		private object _localAppearanceBackup;
+		private FieldInfo[] _appearanceFields;
+		private int _spectatedPlayerIndex = -1;
 
 		public override void Initialize(ModContext context)
 		{
@@ -120,7 +151,7 @@ namespace ZazaFull
 			context.RegisterKeybind("toggle-panel", "Toggle Zaza Panel", "Open separate Zaza panel", "F7", _panel.Toggle);
 			context.RegisterKeybind("teleport-mouse", "Teleport to Mouse", "Teleport to current MouseWorld", "F", TeleportMouse);
 			context.RegisterKeybind("spawn", "Teleport to Spawn", "Teleport to world spawn", "Oem1", TeleportSpawn);
-			context.RegisterKeybind("toggle-player-inspector", "Toggle Player Inspector", "Open the player inspector", "F8", _inspectorPanel.Toggle);
+			context.RegisterKeybind("toggle-player-inspector", "Toggle Player Inspector", "Open the player inspector", "F8", OpenPlayerInspector);
 			FrameEvents.OnPostUpdate += OnPostUpdate;
 			_log.Info("Zaza Full initialized.");
 		}
@@ -138,6 +169,8 @@ namespace ZazaFull
 			_panel.UnregisterDrawCallback();
 			_inspectorPanel.UnregisterDrawCallback();
 			RestoreTemporaryPlayerValues();
+			if (_localInventoryBackup != null) RestoreInventoryBackup();
+			if (_localAppearanceBackup != null) RestoreAppearanceBackup();
 			_harmony?.UnpatchAll("com.yuryssfx.zazafull");
 			_instance = null;
 		}
@@ -154,6 +187,9 @@ namespace ZazaFull
 		public void OnWorldUnload()
 		{
 			RestoreTemporaryPlayerValues();
+			if (_localInventoryBackup != null) RestoreInventoryBackup();
+			if (_localAppearanceBackup != null) RestoreAppearanceBackup();
+			_spectatedPlayerIndex = -1;
 			_selectedPlayerIndex = -1;
 			_previewPlayerIndex = -1;
 			_playerPreview = null;
@@ -186,6 +222,21 @@ namespace ZazaFull
 			_spawnTileY = AccessTools.Field(_mainType, "spawnTileY");
 			_mapField = AccessTools.Field(_mainType, "Map");
 			_mainSpriteBatch = AccessTools.Field(_mainType, "spriteBatch");
+			_mouseRight = AccessTools.Field(_mainType, "mouseRight");
+			_mouseRightRelease = AccessTools.Field(_mainType, "mouseRightRelease");
+			_mouseX = AccessTools.Field(_mainType, "mouseX");
+			_mouseY = AccessTools.Field(_mainType, "mouseY");
+			_screenWidth = AccessTools.Field(_mainType, "screenWidth");
+			_screenHeight = AccessTools.Field(_mainType, "screenHeight");
+			_mainHoverItem = AccessTools.Field(_mainType, "HoverItem");
+			_mainInstance = AccessTools.Field(_mainType, "instance");
+			_screenPosition = AccessTools.Field(_mainType, "screenPosition");
+			_itemSlotType = AccessTools.TypeByName("Terraria.UI.ItemSlot");
+			_itemSlotDraw = FindMethod(_itemSlotType, "Draw", 6);
+			_itemSlotMouseHover = FindMethod(_itemSlotType, "MouseHover", 3);
+			_itemClone = AccessTools.Method(_itemType, "Clone");
+			_itemQuickSpawn = FindMethod(_playerType, "QuickSpawnItem", 3);
+			_mainMouseText = FindMethod(_mainType, "MouseText", 10);
 
 			_active = AccessTools.Field(_playerType, "active");
 			_name = AccessTools.Field(_playerType, "name");
@@ -199,6 +250,8 @@ namespace ZazaFull
 			_armor = AccessTools.Field(_playerType, "armor");
 			_inventory = AccessTools.Field(_playerType, "inventory");
 			_itemAnimation = AccessTools.Field(_playerType, "itemAnimation");
+			_statDefense = AccessTools.Field(_playerType, "statDefense");
+			_playerHostile = AccessTools.Field(_playerType, "hostile");
 			_uiCharacterType = AccessTools.TypeByName("Terraria.GameContent.UI.Elements.UICharacter");
 			if (_uiCharacterType != null)
 			{
@@ -221,10 +274,27 @@ namespace ZazaFull
 			_creativeGodMode = AccessTools.Field(_playerType, "creativeGodMode");
 			_difficulty = AccessTools.Field(_playerType, "difficulty");
 			_noFallDmg = AccessTools.Field(_playerType, "noFallDmg");
+			_dye = AccessTools.Field(_playerType, "dye");
+			_miscEquips = AccessTools.Field(_playerType, "miscEquips");
+			_miscDyes = AccessTools.Field(_playerType, "miscDyes");
+			_mouseInterface = AccessTools.Field(_playerType, "mouseInterface");
+			_playerWidth = AccessTools.Field(_playerType, "width");
+			_playerHeight = AccessTools.Field(_playerType, "height");
+			_appearanceFields = new[]
+			{
+				AccessTools.Field(_playerType, "hair"),
+				AccessTools.Field(_playerType, "hairColor"),
+				AccessTools.Field(_playerType, "skinColor"),
+				AccessTools.Field(_playerType, "eyeColor"),
+				AccessTools.Field(_playerType, "shirtColor"),
+				AccessTools.Field(_playerType, "underShirtColor"),
+				AccessTools.Field(_playerType, "pantsColor"),
+				AccessTools.Field(_playerType, "shoeColor"),
+				AccessTools.Field(_playerType, "skinVariant")
+			};
 
 			if (_npcType != null)
 			{
-				_hostile = AccessTools.Field(_npcType, "friendly");
 				_friendly = AccessTools.Field(_npcType, "friendly");
 				_dontTakeDamage = AccessTools.Field(_npcType, "dontTakeDamage");
 				_npcLife = AccessTools.Field(_npcType, "life");
@@ -244,6 +314,7 @@ namespace ZazaFull
 			{
 				_itemTypeId = AccessTools.Field(_itemType, "type");
 				_itemStack = AccessTools.Field(_itemType, "stack");
+				_itemRarity = AccessTools.Field(_itemType, "rare");
 				_itemPosition = AccessTools.Field(_itemType, "position");
 				_itemActive = AccessTools.Field(_itemType, "active");
 			}
@@ -449,6 +520,8 @@ namespace ZazaFull
 			if (!_config.MasterEnabled)
 			{
 				RestoreTemporaryPlayerValues();
+				if (_localInventoryBackup != null) RestoreInventoryBackup();
+				if (_localAppearanceBackup != null) RestoreAppearanceBackup();
 				return;
 			}
 			if (!Game.InWorld) return;
@@ -489,6 +562,7 @@ namespace ZazaFull
 				ApplyBrushes(player);
 				ApplyRevealMap();
 				ApplyFreeCamera(player);
+				ApplySpectateCamera();
 			}
 			catch (Exception ex)
 			{
@@ -787,6 +861,36 @@ namespace ZazaFull
 				object screen = screenPosition.GetValue(null);
 				SetVectorXY(screen, GetVectorX(mouseWorld) - 640f, GetVectorY(mouseWorld) - 360f);
 			}
+		}
+
+		private void ApplySpectateCamera()
+		{
+			if (_spectatedPlayerIndex < 0 || _screenPosition == null ||
+				_screenWidth == null || _screenHeight == null)
+			{
+				return;
+			}
+			Array players = _playerArray?.GetValue(null) as Array;
+			if (players == null || _spectatedPlayerIndex >= players.Length)
+			{
+				_spectatedPlayerIndex = -1;
+				return;
+			}
+			object target = players.GetValue(_spectatedPlayerIndex);
+			if (target == null || _active == null || !(bool)_active.GetValue(target))
+			{
+				_spectatedPlayerIndex = -1;
+				return;
+			}
+			object position = _position?.GetValue(target);
+			if (position == null) return;
+			float width = _playerWidth == null ? 0 : Convert.ToSingle(_playerWidth.GetValue(target), CultureInfo.InvariantCulture);
+			float height = _playerHeight == null ? 0 : Convert.ToSingle(_playerHeight.GetValue(target), CultureInfo.InvariantCulture);
+			object screen = _screenPosition.GetValue(null);
+			SetVectorXY(screen,
+				GetVectorX(position) + width * 0.5f - (int)_screenWidth.GetValue(null) * 0.5f,
+				GetVectorY(position) + height * 0.5f - (int)_screenHeight.GetValue(null) * 0.5f);
+			_screenPosition.SetValue(null, screen);
 		}
 
 		private void RestoreTemporaryPlayerValues()
@@ -1108,6 +1212,9 @@ namespace ZazaFull
 			_config.LiquidBrush = false;
 			_config.BuilderMenu = false;
 			RestoreTemporaryPlayerValues();
+			_spectatedPlayerIndex = -1;
+			if (_localInventoryBackup != null) RestoreInventoryBackup();
+			if (_localAppearanceBackup != null) RestoreAppearanceBackup();
 			_config.Save();
 		}
 
@@ -1295,10 +1402,6 @@ namespace ZazaFull
 				DrawToggle(ref layout, "Wall brush", () => _config.WallBrush, v => _config.WallBrush = v);
 				DrawToggle(ref layout, "Liquid brush", () => _config.LiquidBrush, v => _config.LiquidBrush = v);
 			}
-			else
-			{
-				DrawPlayerList(ref layout);
-			}
 			_panel.EndDraw();
 		}
 
@@ -1312,106 +1415,519 @@ namespace ZazaFull
 			}
 		}
 
-		private void DrawPlayerList(ref StackLayout layout)
-		{
-			Array players = _playerArray?.GetValue(null) as Array;
-			if (players == null)
-			{
-				layout.Label("Player list unavailable.");
-				return;
-			}
-			int shown = 0;
-			for (int i = 0; i < players.Length && shown < 12; i++)
-			{
-				object player = players.GetValue(i);
-				if (player == null || _active == null || !(bool)_active.GetValue(player))
-				{
-					continue;
-				}
-				string playerName = _name == null ? "Player " + i : _name.GetValue(player) as string;
-				object position = _position?.GetValue(player);
-				string displayName = string.IsNullOrWhiteSpace(playerName) ? "Player " + i : playerName;
-				string coordinates = position == null
-					? "position unavailable"
-					: $"{GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}";
-				layout.Label($"{displayName}: {coordinates}");
-				if (layout.Button("Inspect " + displayName))
-				{
-					_selectedPlayerIndex = i;
-					_inspectorPanel.Toggle();
-				}
-				shown++;
-			}
-			if (shown == 0)
-			{
-				layout.Label("No active players.");
-			}
-		}
-
 		private void OpenPlayerInspector()
 		{
-			Array players = _playerArray?.GetValue(null) as Array;
-			if (players == null)
-			{
-				PrintChat("Player list unavailable.");
-				return;
-			}
-
-			int localIndex = _localPlayerIndex == null ? -1 : (int)_localPlayerIndex.GetValue(null);
-			for (int i = 0; i < players.Length; i++)
-			{
-				object player = players.GetValue(i);
-				if (i != localIndex && player != null && _active != null && (bool)_active.GetValue(player))
-				{
-					_selectedPlayerIndex = i;
-					_inspectorPanel.Toggle();
-					return;
-				}
-			}
-			PrintChat("No other active players.");
+			_showInspectorDetails = false;
+			_inspectorPanel.Toggle();
 		}
 
 		private void DrawInspectorPanel()
+		{
+			try
+			{
+				DrawInspectorPanelCore();
+			}
+			catch (Exception ex)
+			{
+				if (!_inspectorFailureLogged)
+				{
+					_inspectorFailureLogged = true;
+					_log.Warn("Player inspector could not draw this frame: " + ex.Message);
+				}
+			}
+		}
+
+		private void DrawInspectorPanelCore()
 		{
 			if (!_inspectorPanel.BeginDraw())
 			{
 				return;
 			}
 
-			var layout = new StackLayout(_inspectorPanel.ContentX, _inspectorPanel.ContentY, _inspectorPanel.ContentWidth, 6);
-			Array players = _playerArray?.GetValue(null) as Array;
-			if (players == null || _selectedPlayerIndex < 0 || _selectedPlayerIndex >= players.Length)
+			try
 			{
-				layout.Label("Select a player from the Players tab.");
+				Array players = _playerArray?.GetValue(null) as Array;
+				if (players == null)
+				{
+					var unavailable = new StackLayout(_inspectorPanel.ContentX, _inspectorPanel.ContentY, _inspectorPanel.ContentWidth, 6);
+					unavailable.Label("Player list unavailable.");
+					return;
+				}
+
+				RefreshActivePlayers(players);
+				object localPlayer = GetLocalPlayer();
+				if (_mouseInterface != null && localPlayer != null)
+				{
+					_mouseInterface.SetValue(localPlayer, true);
+				}
+
+				if (_showInspectorDetails && (_selectedPlayerIndex < 0 || _selectedPlayerIndex >= players.Length ||
+					players.GetValue(_selectedPlayerIndex) == null || _active == null ||
+					!(bool)_active.GetValue(players.GetValue(_selectedPlayerIndex))))
+				{
+					_showInspectorDetails = false;
+				}
+				if (_showInspectorDetails)
+				{
+					DrawInspectorPlayerDetails(players.GetValue(_selectedPlayerIndex));
+					DrawHoveredItemTooltip();
+				}
+				else
+				{
+					DrawInspectorPlayerList(players);
+				}
+			}
+			finally
+			{
 				_inspectorPanel.EndDraw();
-				return;
+			}
+		}
+
+		private void RefreshActivePlayers(Array players)
+		{
+			List<int> activePlayers = new List<int>();
+			for (int i = 0; i < players.Length; i++)
+			{
+				object player = players.GetValue(i);
+				if (player != null && _active != null && (bool)_active.GetValue(player))
+				{
+					activePlayers.Add(i);
+				}
+			}
+			_activePlayers = activePlayers.ToArray();
+			int pageCount = Math.Max(1, (_activePlayers.Length + 11) / 12);
+			_playerListPage = Math.Max(0, Math.Min(_playerListPage, pageCount - 1));
+		}
+
+		private void DrawInspectorPlayerList(Array players)
+		{
+			var layout = new StackLayout(_inspectorPanel.ContentX + 12, _inspectorPanel.ContentY + 8,
+				_inspectorPanel.ContentWidth - 24, 6);
+			layout.SectionHeader("Players online: " + _activePlayers.Length);
+			int pageCount = Math.Max(1, (_activePlayers.Length + 11) / 12);
+			if (layout.Button("Previous page"))
+			{
+				_playerListPage = Math.Max(0, _playerListPage - 1);
+			}
+			layout.Label($"Page {_playerListPage + 1} / {pageCount}");
+			if (layout.Button("Next page"))
+			{
+				_playerListPage = Math.Min(pageCount - 1, _playerListPage + 1);
 			}
 
-			object player = players.GetValue(_selectedPlayerIndex);
-			if (player == null || _active == null || !(bool)_active.GetValue(player))
+			int start = _playerListPage * 12;
+			int end = Math.Min(_activePlayers.Length, start + 12);
+			for (int j = start; j < end; j++)
 			{
-				layout.Label("Selected player is no longer active.");
-				_inspectorPanel.EndDraw();
-				return;
+				int playerIndex = _activePlayers[j];
+				object player = players.GetValue(playerIndex);
+				string playerName = _name?.GetValue(player) as string;
+				string displayName = string.IsNullOrWhiteSpace(playerName) ? "Player " + playerIndex : playerName;
+				if (layout.Button(displayName + "  |  HP " + ReadIntField(_statLife, player) +
+					"/" + ReadIntField(_statLifeMax, player)))
+				{
+					_selectedPlayerIndex = playerIndex;
+					_showInspectorDetails = true;
+				}
+			}
+			if (_activePlayers.Length == 0)
+			{
+				layout.Label("No active players.");
+			}
+		}
+
+		private void DrawInspectorPlayerDetails(object player)
+		{
+			float x = _inspectorPanel.ContentX + 12;
+			float y = _inspectorPanel.ContentY + 8;
+			var left = new StackLayout((int)x, (int)y, 220, 5);
+			left.SectionHeader("Player details");
+			if (left.Button("<-- Back")) _showInspectorDetails = false;
+			if (left.Button("< Prev"))
+			{
+				SelectAdjacentPlayer(-1);
+				player = GetSelectedPlayer();
+			}
+			if (left.Button("Next >"))
+			{
+				SelectAdjacentPlayer(1);
+				player = GetSelectedPlayer();
 			}
 
 			string name = _name?.GetValue(player) as string;
-			layout.SectionHeader(string.IsNullOrWhiteSpace(name) ? "Player " + _selectedPlayerIndex : name);
-			DrawPlayerPreview(player,
-				_inspectorPanel.ContentX + _inspectorPanel.ContentWidth - 72f,
-				_inspectorPanel.ContentY + 8f);
+			left.Label("Username: " + (string.IsNullOrWhiteSpace(name) ? "Player " + _selectedPlayerIndex : name));
+			left.Label("Health: " + ReadIntField(_statLife, player) + "/" + ReadIntField(_statLifeMax, player));
+			left.Label("Mana: " + ReadIntField(_statMana, player) + "/" + ReadIntField(_statManaMax, player));
+			left.Label("Defense: " + ReadIntField(_statDefense, player));
+			left.Label("PvP: " + (_playerHostile != null && (bool)_playerHostile.GetValue(player)));
+			if (left.Button("Teleport")) TeleportToSelectedPlayer(player);
+			if (left.Button(_localInventoryBackup == null ? "Clone Inventory" : "Restore Inventory"))
+				CloneOrRestoreInventory(player);
+			if (left.Button(_localAppearanceBackup == null ? "Clone Appearance" : "Restore Appearance"))
+				CloneOrRestoreAppearance(player);
+			if (left.Button(_spectatedPlayerIndex == _selectedPlayerIndex ? "Stop Spectating" : "Spectate Player"))
+				ToggleSpectate();
+			if (left.Button("Annoy Player"))
+				PrintChat("Annoy Player behavior needs confirmation before activation.");
+
+			DrawPlayerPreview(player, x + 270, y + 6);
+			float gridX = x + 238;
+			float gridY = y + 255;
+			DrawLabel(new StackLayout((int)gridX, (int)gridY - 28, 450, 2), "Inventory (right-click to duplicate)");
+			Array inventory = _inventory?.GetValue(player) as Array;
+			if (inventory != null)
+			{
+				for (int i = 0; i < Math.Min(50, inventory.Length); i++)
+				{
+					DrawPlayerItemSlot(inventory, 0, i, gridX + (i % 10) * 44f, gridY + (i / 10) * 44f);
+				}
+				DrawItemGroup(inventory, 50, 4, 0, gridX + 455, gridY, "Coins");
+				DrawItemGroup(inventory, 54, 4, 0, gridX + 505, gridY, "Ammo");
+			}
+
+			Array armor = _armor?.GetValue(player) as Array;
+			Array dye = _dye?.GetValue(player) as Array;
+			if (armor != null)
+			{
+				DrawLabel(new StackLayout((int)x + 775, (int)gridY - 28, 180, 2), "Equipment");
+				for (int i = 0; i < Math.Min(20, armor.Length); i++)
+				{
+					DrawPlayerItemSlot(armor, i < 10 ? 8 : 9, i,
+						x + 775 + (i % 4) * 44f, gridY + (i / 4) * 44f);
+				}
+			}
+			if (dye != null)
+			{
+				DrawLabel(new StackLayout((int)x + 775, (int)gridY + 5 * 44, 180, 2), "Dyes");
+				for (int i = 0; i < Math.Min(10, dye.Length); i++)
+				{
+					DrawPlayerItemSlot(dye, 12, i,
+						x + 775 + (i % 4) * 44f, gridY + 5 * 44f + 24f + (i / 4) * 44f);
+				}
+			}
+
 			object position = _position?.GetValue(player);
 			object velocity = _velocity?.GetValue(player);
-			layout.Label(position == null ? "Position unavailable" :
+			var info = new StackLayout((int)x + 270, (int)y + 86, 440, 4);
+			info.Label(position == null ? "Position unavailable" :
 				$"Position: {GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}");
-			layout.Label("Health: " + ReadIntField(_statLife, player) + " / " + ReadIntField(_statLifeMax, player));
-			layout.Label("Mana: " + ReadIntField(_statMana, player) + " / " + ReadIntField(_statManaMax, player));
-			layout.Label("Activity: " + DescribePlayerActivity(velocity, ReadIntField(_itemAnimation, player)));
-			layout.SectionHeader("Equipment");
-			DrawItemSlots(ref layout, _armor?.GetValue(player) as Array, 0, 10);
-			layout.SectionHeader("Inventory");
-			DrawItemSlots(ref layout, _inventory?.GetValue(player) as Array, 0, 10);
-			_inspectorPanel.EndDraw();
+			info.Label("Activity: " + DescribePlayerActivity(velocity, ReadIntField(_itemAnimation, player)));
+		}
+
+		private void DrawHoveredItemTooltip()
+		{
+			if (_mainMouseText == null || _mainHoverItem == null || _mainInstance == null)
+			{
+				return;
+			}
+			object hoverItem = _mainHoverItem.GetValue(null);
+			if (hoverItem == null || ReadIntField(_itemTypeId, hoverItem) <= 0)
+			{
+				return;
+			}
+			object mainInstance = _mainInstance.GetValue(null);
+			if (mainInstance == null) return;
+			string tooltipName = AccessTools.Property(hoverItem.GetType(), "Name")?.GetValue(hoverItem, null) as string;
+			int rarity = ReadIntField(_itemRarity, hoverItem);
+			_mainMouseText.Invoke(mainInstance, new object[] { tooltipName, null, rarity, (byte)0,
+				-1, -1, -1, -1, 0, false });
+		}
+
+		private static void DrawLabel(StackLayout layout, string text)
+		{
+			layout.Label(text);
+		}
+
+		private object GetSelectedPlayer()
+		{
+			Array players = _playerArray?.GetValue(null) as Array;
+			return players != null && _selectedPlayerIndex >= 0 && _selectedPlayerIndex < players.Length
+				? players.GetValue(_selectedPlayerIndex)
+				: null;
+		}
+
+		private void SelectAdjacentPlayer(int direction)
+		{
+			if (_activePlayers.Length == 0)
+			{
+				return;
+			}
+			int current = Array.IndexOf(_activePlayers, _selectedPlayerIndex);
+			if (current < 0) current = 0;
+			current = (current + direction + _activePlayers.Length) % _activePlayers.Length;
+			_selectedPlayerIndex = _activePlayers[current];
+			_playerPreview = null;
+		}
+
+		private void TeleportToSelectedPlayer(object target)
+		{
+			if (!RequireMasterEnabled() || target == null) return;
+			object localPlayer = GetLocalPlayer();
+			object position = _position?.GetValue(target);
+			if (localPlayer == null || position == null) return;
+			float offsetX = _playerWidth == null ? 0 : Convert.ToSingle(_playerWidth.GetValue(target), CultureInfo.InvariantCulture) * 0.5f;
+			float offsetY = _playerHeight == null ? 0 : Convert.ToSingle(_playerHeight.GetValue(target), CultureInfo.InvariantCulture);
+			SetPlayerPosition(localPlayer, GetVectorX(position) + offsetX, GetVectorY(position) + offsetY);
+			SendPlayerPosition();
+		}
+
+		private void CloneOrRestoreInventory(object sourcePlayer)
+		{
+			if (!RequireMasterEnabled()) return;
+			object localPlayer = GetLocalPlayer();
+			if (localPlayer == null || sourcePlayer == null) return;
+
+			FieldInfo[] fields = { _inventory, _armor, _dye, _miscEquips, _miscDyes };
+			if (_localInventoryBackup == null)
+			{
+				Dictionary<FieldInfo, Array> backup = new Dictionary<FieldInfo, Array>();
+				foreach (FieldInfo field in fields)
+				{
+					if (field == null) continue;
+					Array local = field.GetValue(localPlayer) as Array;
+					Array source = field.GetValue(sourcePlayer) as Array;
+					if (local == null || source == null) continue;
+					backup[field] = CloneItemArray(local);
+					CopyItemArray(source, local);
+				}
+				_localInventoryBackup = backup;
+			}
+			else
+			{
+				RestoreInventoryBackup();
+			}
+
+			SyncLocalPlayerItems(localPlayer);
+		}
+
+		private void RestoreInventoryBackup()
+		{
+			object localPlayer = GetLocalPlayer();
+			if (localPlayer == null || _localInventoryBackup == null) return;
+			Dictionary<FieldInfo, Array> backup = (Dictionary<FieldInfo, Array>)_localInventoryBackup;
+			foreach (KeyValuePair<FieldInfo, Array> entry in backup)
+			{
+				Array local = entry.Key.GetValue(localPlayer) as Array;
+				if (local != null) CopyItemArray(entry.Value, local);
+			}
+			_localInventoryBackup = null;
+			SyncLocalPlayerItems(localPlayer);
+		}
+
+		private Array CloneItemArray(Array source)
+		{
+			Array copy = Array.CreateInstance(source.GetType().GetElementType(), source.Length);
+			for (int i = 0; i < source.Length; i++)
+			{
+				object item = source.GetValue(i);
+				copy.SetValue(CloneItem(item), i);
+			}
+			return copy;
+		}
+
+		private void CopyItemArray(Array source, Array destination)
+		{
+			int count = Math.Min(source.Length, destination.Length);
+			for (int i = 0; i < count; i++)
+			{
+				destination.SetValue(CloneItem(source.GetValue(i)), i);
+			}
+		}
+
+		private object CloneItem(object item)
+		{
+			return item == null || _itemClone == null ? item : _itemClone.Invoke(item, null);
+		}
+
+		private void SyncLocalPlayerItems(object player)
+		{
+			if (_netMessageSendData == null || _localPlayerIndex == null) return;
+			int playerIndex = (int)_localPlayerIndex.GetValue(null);
+			ParameterInfo[] parameters = _netMessageSendData.GetParameters();
+			Array inventory = _inventory?.GetValue(player) as Array;
+			Array armor = _armor?.GetValue(player) as Array;
+			Array dye = _dye?.GetValue(player) as Array;
+			Array misc = _miscEquips?.GetValue(player) as Array;
+			Array miscDyes = _miscDyes?.GetValue(player) as Array;
+			SyncItemArray(parameters, playerIndex, inventory, GetPlayerSlotOffset("Inventory0", 0), 58);
+			SyncItemArray(parameters, playerIndex, armor, GetPlayerSlotOffset("Armor0", 59));
+			SyncItemArray(parameters, playerIndex, dye, GetPlayerSlotOffset("Dye0", 79));
+			SyncItemArray(parameters, playerIndex, misc, GetPlayerSlotOffset("Misc0", 89));
+			SyncItemArray(parameters, playerIndex, miscDyes, GetPlayerSlotOffset("MiscDye0", 94));
+			SendNetMessage(parameters, 4, playerIndex);
+		}
+
+		private int GetPlayerSlotOffset(string slotField, int fallback)
+		{
+			FieldInfo field = AccessTools.Field(AccessTools.TypeByName("Terraria.ID.PlayerItemSlotID"), slotField);
+			return field == null ? fallback : Convert.ToInt32(field.GetValue(null), CultureInfo.InvariantCulture);
+		}
+
+		private void SyncItemArray(ParameterInfo[] parameters, int playerIndex, Array items, int slotOffset, int slotCount = -1)
+		{
+			if (items == null) return;
+			int count = slotCount < 0 ? items.Length : Math.Min(items.Length, slotCount);
+			for (int i = 0; i < count; i++)
+			{
+				object item = items.GetValue(i);
+				int prefix = ReadIntField(AccessTools.Field(_itemType, "prefix"), item);
+				SendNetMessage(parameters, 5, playerIndex, slotOffset + i, prefix);
+			}
+		}
+
+		private void SendNetMessage(ParameterInfo[] parameters, int messageType, params object[] values)
+		{
+			try
+			{
+				object[] args = new object[parameters.Length];
+				for (int i = 0; i < parameters.Length; i++)
+				{
+					args[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue :
+						parameters[i].ParameterType.IsValueType ? Activator.CreateInstance(parameters[i].ParameterType) : null;
+				}
+				args[0] = messageType;
+				if (args.Length > 1) args[1] = -1;
+				if (args.Length > 2) args[2] = -1;
+				if (args.Length > 3) args[3] = null;
+				for (int i = 0; i < values.Length && i + 4 < args.Length; i++)
+				{
+					args[i + 4] = values[i] == null
+						? null
+						: Convert.ChangeType(values[i], parameters[i + 4].ParameterType, CultureInfo.InvariantCulture);
+				}
+				_netMessageSendData.Invoke(null, args);
+			}
+			catch (Exception ex)
+			{
+				_log.Warn("Could not synchronize cloned player data: " + ex.Message);
+			}
+		}
+
+		private void CloneOrRestoreAppearance(object sourcePlayer)
+		{
+			if (!RequireMasterEnabled() || sourcePlayer == null) return;
+			object localPlayer = GetLocalPlayer();
+			if (localPlayer == null || _appearanceFields == null) return;
+			if (_localAppearanceBackup == null)
+			{
+				Dictionary<FieldInfo, object> backup = new Dictionary<FieldInfo, object>();
+				foreach (FieldInfo field in _appearanceFields)
+				{
+					if (field == null) continue;
+					backup[field] = field.GetValue(localPlayer);
+					field.SetValue(localPlayer, field.GetValue(sourcePlayer));
+				}
+				_localAppearanceBackup = backup;
+			}
+			else
+			{
+				RestoreAppearanceBackup();
+			}
+			if (_netMessageSendData != null && _localPlayerIndex != null)
+				SendNetMessage(_netMessageSendData.GetParameters(), 4, (int)_localPlayerIndex.GetValue(null));
+		}
+
+		private void RestoreAppearanceBackup()
+		{
+			object localPlayer = GetLocalPlayer();
+			if (localPlayer == null || _localAppearanceBackup == null) return;
+			Dictionary<FieldInfo, object> backup = (Dictionary<FieldInfo, object>)_localAppearanceBackup;
+			foreach (KeyValuePair<FieldInfo, object> entry in backup)
+			{
+				entry.Key.SetValue(localPlayer, entry.Value);
+			}
+			_localAppearanceBackup = null;
+			if (_netMessageSendData != null && _localPlayerIndex != null)
+				SendNetMessage(_netMessageSendData.GetParameters(), 4, (int)_localPlayerIndex.GetValue(null));
+		}
+
+		private void ToggleSpectate()
+		{
+			if (!RequireMasterEnabled()) return;
+			_spectatedPlayerIndex = _spectatedPlayerIndex == _selectedPlayerIndex ? -1 : _selectedPlayerIndex;
+		}
+
+		private void DrawItemGroup(Array items, int start, int count, int context, float x, float y, string title)
+		{
+			var heading = new StackLayout((int)x - 2, (int)y - 28, 45, 2);
+			heading.Label(title);
+			for (int i = 0; i < count && start + i < items.Length; i++)
+			{
+				DrawPlayerItemSlot(items, context, start + i, x, y + i * 44f);
+			}
+		}
+
+		private void DrawPlayerItemSlot(Array items, int context, int slot, float x, float y)
+		{
+			int mouseX = _mouseX == null ? -1 : (int)_mouseX.GetValue(null);
+			int mouseY = _mouseY == null ? -1 : (int)_mouseY.GetValue(null);
+			bool hovered = mouseX >= x && mouseX < x + 40 && mouseY >= y && mouseY < y + 40;
+			if (hovered)
+			{
+				object local = GetLocalPlayer();
+				if (_mouseInterface != null && local != null) _mouseInterface.SetValue(local, true);
+				_itemSlotMouseHover?.Invoke(null, new object[] { items, context, slot });
+				if (_mouseRight != null && _mouseRightRelease != null &&
+					(bool)_mouseRight.GetValue(null) && (bool)_mouseRightRelease.GetValue(null))
+				{
+					DuplicateItemToLocal(items.GetValue(slot));
+					_mouseRightRelease.SetValue(null, false);
+				}
+			}
+
+			object spriteBatch = _mainSpriteBatch?.GetValue(null);
+			if (spriteBatch == null || _itemSlotDraw == null) return;
+			object position = CreateXnaVector2(x, y);
+			object white = GetWhiteColor();
+			_itemSlotDraw.Invoke(null, new[] { spriteBatch, items, (object)context, slot, position, white });
+		}
+
+		private void DuplicateItemToLocal(object item)
+		{
+			if (!RequireMasterEnabled() || item == null) return;
+			int type = ReadIntField(_itemTypeId, item);
+			int stack = ReadIntField(_itemStack, item);
+			if (type <= 0 || stack <= 0) return;
+
+			object local = GetLocalPlayer();
+			if (local == null || _itemQuickSpawn == null) return;
+			Type worldGen = AccessTools.TypeByName("Terraria.WorldGen");
+			MethodInfo sourceFactory = AccessTools.Method(worldGen, "GetItemSource_FromTreeShake", new[] { typeof(int), typeof(int) });
+			object position = _position?.GetValue(local);
+			if (sourceFactory == null || position == null)
+			{
+				PrintChat("Could not duplicate item: item source is unavailable.");
+				return;
+			}
+			int tileX = (int)(GetVectorX(position) / 16f);
+			int tileY = (int)(GetVectorY(position) / 16f);
+			object source = sourceFactory.Invoke(null, new object[] { tileX, tileY });
+			_itemQuickSpawn.Invoke(local, new[] { source, (object)type, stack });
+		}
+
+		private object CreateXnaVector2(float x, float y)
+		{
+			Type vectorType = AccessTools.TypeByName("Microsoft.Xna.Framework.Vector2");
+			return Activator.CreateInstance(vectorType, new object[] { x, y });
+		}
+
+		private object GetWhiteColor()
+		{
+			Type colorType = AccessTools.TypeByName("Microsoft.Xna.Framework.Color");
+			PropertyInfo whiteProperty = AccessTools.Property(colorType, "White");
+			if (whiteProperty != null) return whiteProperty.GetValue(null, null);
+			return AccessTools.Field(colorType, "White")?.GetValue(null);
+		}
+
+		private MethodInfo FindMethod(Type type, string name, int parameterCount)
+		{
+			if (type == null) return null;
+			foreach (MethodInfo method in AccessTools.GetDeclaredMethods(type))
+			{
+				if (method.Name == name && method.GetParameters().Length == parameterCount)
+					return method;
+			}
+			return null;
 		}
 
 		private void DrawPlayerPreview(object player, float x, float y)
@@ -1480,30 +1996,6 @@ namespace ZazaFull
 			MethodInfo set = AccessTools.Method(field.FieldType, "Set", new[] { typeof(float), typeof(float) });
 			set?.Invoke(dimension, new object[] { pixels, 0f });
 			field.SetValue(_playerPreview, dimension);
-		}
-
-		private void DrawItemSlots(ref StackLayout layout, Array items, int start, int count)
-		{
-			if (items == null)
-			{
-				layout.Label("Unavailable");
-				return;
-			}
-			int end = Math.Min(items.Length, start + count);
-			for (int i = start; i < end; i++)
-			{
-				object item = items.GetValue(i);
-				if (item == null)
-				{
-					continue;
-				}
-				int type = ReadIntField(_itemTypeId, item);
-				int stack = ReadIntField(_itemStack, item);
-				if (type > 0 && stack > 0)
-				{
-					layout.Label($"Slot {i + 1}: item {type} x{stack}");
-				}
-			}
 		}
 
 		private static int ReadIntField(FieldInfo field, object instance)
