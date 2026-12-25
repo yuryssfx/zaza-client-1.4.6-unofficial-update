@@ -19,6 +19,7 @@ namespace ZazaFull
 		internal bool ExtendedPlacementRange { get; set; }
 		internal bool InfiniteMinions { get; set; }
 		internal bool Noclip { get; set; }
+		internal bool MouseTeleport { get; set; } = true;
 		internal bool FreeCamera { get; set; }
 		internal bool RevealMap { get; set; }
 		internal bool AutoKillProjectiles { get; set; }

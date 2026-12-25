@@ -1,7 +1,7 @@
 {
   "id": "zaza-full",
   "name": "Zaza Full",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "framework_version": ">=0.4.0",
   "author": "yuryssfx",
   "description": "Separate Zaza-style panel and chat commands for Terraria 1.4.6.1.",

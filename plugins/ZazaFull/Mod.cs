@@ -81,6 +81,7 @@ namespace ZazaFull
 		private FieldInfo _playerWidth;
 		private FieldInfo _playerHeight;
 		private FieldInfo _screenPosition;
+		private FieldInfo _inventoryScale;
 		private FieldInfo _friendly;
 		private FieldInfo _dontTakeDamage;
 		private FieldInfo _npcLife;
@@ -125,8 +126,14 @@ namespace ZazaFull
 		private int _previewRefreshTicks;
 		private object _playerPreview;
 		private object _previewGameTime;
+		private object _whiteColor;
+		private readonly Dictionary<long, object> _slotPositions = new Dictionary<long, object>();
+		private float _previewLastX = float.NaN;
+		private float _previewLastY = float.NaN;
+		private int _inspectorFrame;
 		private bool _previewFailureLogged;
 		private bool _inspectorFailureLogged;
+		private bool _hoveredInspectorItem;
 		private bool _showInspectorDetails;
 		private int _playerListPage;
 		private int[] _activePlayers = new int[0];
@@ -231,6 +238,7 @@ namespace ZazaFull
 			_mainHoverItem = AccessTools.Field(_mainType, "HoverItem");
 			_mainInstance = AccessTools.Field(_mainType, "instance");
 			_screenPosition = AccessTools.Field(_mainType, "screenPosition");
+			_inventoryScale = AccessTools.Field(_mainType, "inventoryScale");
 			_itemSlotType = AccessTools.TypeByName("Terraria.UI.ItemSlot");
 			_itemSlotDraw = FindMethod(_itemSlotType, "Draw", 6);
 			_itemSlotMouseHover = FindMethod(_itemSlotType, "MouseHover", 3);
@@ -929,7 +937,7 @@ namespace ZazaFull
 
 		private void TeleportMouse()
 		{
-			if (!RequireMasterEnabled())
+			if (!RequireMasterEnabled() || !_config.MouseTeleport)
 			{
 				return;
 			}
@@ -1202,6 +1210,7 @@ namespace ZazaFull
 			_config.ExtendedPlacementRange = false;
 			_config.InfiniteMinions = false;
 			_config.Noclip = false;
+			_config.MouseTeleport = false;
 			_config.FreeCamera = false;
 			_config.RevealMap = false;
 			_config.AutoKillProjectiles = false;
@@ -1380,6 +1389,7 @@ namespace ZazaFull
 			else if (_activeTab == 1)
 			{
 				DrawToggle(ref layout, "Noclip", () => _config.Noclip, v => _config.Noclip = v);
+				DrawToggle(ref layout, "Mouse teleport", () => _config.MouseTeleport, v => _config.MouseTeleport = v);
 				DrawToggle(ref layout, "Free camera", () => _config.FreeCamera, v => _config.FreeCamera = v);
 				if (layout.Button("Teleport to world spawn")) TeleportSpawn();
 				if (layout.Button("Teleport to mouse")) TeleportMouse();
@@ -1446,6 +1456,8 @@ namespace ZazaFull
 
 			try
 			{
+				_inspectorFrame++;
+				_hoveredInspectorItem = false;
 				Array players = _playerArray?.GetValue(null) as Array;
 				if (players == null)
 				{
@@ -1538,6 +1550,21 @@ namespace ZazaFull
 
 		private void DrawInspectorPlayerDetails(object player)
 		{
+			float oldScale = _inventoryScale == null ? 1f :
+				Convert.ToSingle(_inventoryScale.GetValue(null), CultureInfo.InvariantCulture);
+			try
+			{
+				if (_inventoryScale != null) _inventoryScale.SetValue(null, 0.82f);
+				DrawInspectorPlayerDetailsCore(player);
+			}
+			finally
+			{
+				if (_inventoryScale != null) _inventoryScale.SetValue(null, oldScale);
+			}
+		}
+
+		private void DrawInspectorPlayerDetailsCore(object player)
+		{
 			float x = _inspectorPanel.ContentX + 12;
 			float y = _inspectorPanel.ContentY + 8;
 			var left = new StackLayout((int)x, (int)y, 220, 5);
@@ -1616,7 +1643,7 @@ namespace ZazaFull
 
 		private void DrawHoveredItemTooltip()
 		{
-			if (_mainMouseText == null || _mainHoverItem == null || _mainInstance == null)
+			if (!_hoveredInspectorItem || _mainMouseText == null || _mainHoverItem == null || _mainInstance == null)
 			{
 				return;
 			}
@@ -1859,11 +1886,13 @@ namespace ZazaFull
 
 		private void DrawPlayerItemSlot(Array items, int context, int slot, float x, float y)
 		{
+			const float slotSize = 42f;
 			int mouseX = _mouseX == null ? -1 : (int)_mouseX.GetValue(null);
 			int mouseY = _mouseY == null ? -1 : (int)_mouseY.GetValue(null);
-			bool hovered = mouseX >= x && mouseX < x + 40 && mouseY >= y && mouseY < y + 40;
+			bool hovered = mouseX >= x && mouseX < x + slotSize && mouseY >= y && mouseY < y + slotSize;
 			if (hovered)
 			{
+				_hoveredInspectorItem = true;
 				object local = GetLocalPlayer();
 				if (_mouseInterface != null && local != null) _mouseInterface.SetValue(local, true);
 				_itemSlotMouseHover?.Invoke(null, new object[] { items, context, slot });
@@ -1877,9 +1906,23 @@ namespace ZazaFull
 
 			object spriteBatch = _mainSpriteBatch?.GetValue(null);
 			if (spriteBatch == null || _itemSlotDraw == null) return;
-			object position = CreateXnaVector2(x, y);
-			object white = GetWhiteColor();
-			_itemSlotDraw.Invoke(null, new[] { spriteBatch, items, (object)context, slot, position, white });
+			object position = GetCachedSlotPosition(x, y);
+			if (_whiteColor == null) _whiteColor = GetWhiteColor();
+			_itemSlotDraw.Invoke(null, new[] { spriteBatch, items, (object)context, slot, position, _whiteColor });
+		}
+
+		private object GetCachedSlotPosition(float x, float y)
+		{
+			int ix = (int)Math.Round(x);
+			int iy = (int)Math.Round(y);
+			long key = ((long)ix << 32) | (uint)iy;
+			if (_slotPositions.Count > 512) _slotPositions.Clear();
+			if (!_slotPositions.TryGetValue(key, out object position))
+			{
+				position = CreateXnaVector2(ix, iy);
+				_slotPositions[key] = position;
+			}
+			return position;
 		}
 
 		private void DuplicateItemToLocal(object item)
@@ -1953,7 +1996,7 @@ namespace ZazaFull
 					_previewPlayerIndex = _selectedPlayerIndex;
 					_previewRefreshTicks = 0;
 				}
-				else if (++_previewRefreshTicks % 4 == 0 && _previewPlayerField != null)
+				else if (++_previewRefreshTicks % 30 == 0 && _previewPlayerField != null)
 				{
 					MethodInfo clone = AccessTools.Method(_playerType, "SerializedClone");
 					if (clone != null)
@@ -1964,10 +2007,18 @@ namespace ZazaFull
 
 				SetPreviewDimension("Left", x);
 				SetPreviewDimension("Top", y);
-				SetPreviewDimension("Width", 64f);
-				SetPreviewDimension("Height", 64f);
-				_previewUpdate?.Invoke(_playerPreview, new[] { _previewGameTime });
-				_previewRecalculate?.Invoke(_playerPreview, null);
+				if (_previewLastX != x || _previewLastY != y)
+				{
+					SetPreviewDimension("Width", 64f);
+					SetPreviewDimension("Height", 64f);
+					_previewRecalculate?.Invoke(_playerPreview, null);
+					_previewLastX = x;
+					_previewLastY = y;
+				}
+				if (_inspectorFrame % 10 == 0)
+				{
+					_previewUpdate?.Invoke(_playerPreview, new[] { _previewGameTime });
+				}
 				object spriteBatch = _mainSpriteBatch.GetValue(null);
 				if (spriteBatch != null)
 				{
