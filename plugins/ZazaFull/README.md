@@ -16,6 +16,7 @@ Travel tab. Teleport-to-mouse is ignored while the fullscreen map, chat, or
 main menu is open, and positions outside the world are rejected. Inspector
 item slots use a fixed Terraria UI scale; the animated preview uses a cached
 player clone and Terraria's player renderer without changing SpriteBatch state.
+The preview pauses and refreshes its clone when any player is teleporting.
 Teleport-to-mouse is available with F or `.tpm`; spawn teleport is available
 with its configured keybind or `.spawn`. Map-click teleport is not implemented
 and reports that limitation instead of setting an inactive toggle. `.off` disables the feature

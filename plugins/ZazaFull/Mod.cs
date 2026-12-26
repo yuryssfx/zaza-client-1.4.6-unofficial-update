@@ -63,7 +63,6 @@ namespace ZazaFull
 		private FieldInfo _noFallDmg;
 		private FieldInfo _armor;
 		private FieldInfo _inventory;
-		private FieldInfo _itemAnimation;
 		private FieldInfo _statDefense;
 		private FieldInfo _playerHostile;
 		private FieldInfo _dye;
@@ -85,6 +84,8 @@ namespace ZazaFull
 		private FieldInfo _mapFullscreen;
 		private FieldInfo _gameMenu;
 		private FieldInfo _drawingPlayerChat;
+		private FieldInfo _teleportTime;
+		private FieldInfo _teleporting;
 		private FieldInfo _friendly;
 		private FieldInfo _dontTakeDamage;
 		private FieldInfo _npcLife;
@@ -132,6 +133,7 @@ namespace ZazaFull
 		private int _selectedPlayerIndex = -1;
 		private int _previewPlayerIndex = -1;
 		private int _previewRefreshTicks;
+		private bool _previewNeedsRefresh;
 		private object _playerPreview;
 		private object _whiteColor;
 		private readonly Dictionary<long, object> _slotPositions = new Dictionary<long, object>();
@@ -205,6 +207,7 @@ namespace ZazaFull
 			_spectatedPlayerIndex = -1;
 			_selectedPlayerIndex = -1;
 			_previewPlayerIndex = -1;
+			_previewNeedsRefresh = false;
 			_playerPreview = null;
 		}
 
@@ -248,6 +251,8 @@ namespace ZazaFull
 			_mapFullscreen = AccessTools.Field(_mainType, "mapFullscreen");
 			_gameMenu = AccessTools.Field(_mainType, "gameMenu");
 			_drawingPlayerChat = AccessTools.Field(_mainType, "drawingPlayerChat");
+			_teleportTime = AccessTools.Field(_playerType, "teleportTime");
+			_teleporting = AccessTools.Field(_playerType, "teleporting");
 			_playerRenderer = AccessTools.Field(_mainType, "PlayerRenderer");
 			_camera = AccessTools.Field(_mainType, "Camera");
 			_playerRendererType = _playerRenderer == null ? null : _playerRenderer.FieldType;
@@ -270,7 +275,6 @@ namespace ZazaFull
 			_statManaMax = AccessTools.Field(_playerType, "statManaMax2");
 			_armor = AccessTools.Field(_playerType, "armor");
 			_inventory = AccessTools.Field(_playerType, "inventory");
-			_itemAnimation = AccessTools.Field(_playerType, "itemAnimation");
 			_statDefense = AccessTools.Field(_playerType, "statDefense");
 			_playerHostile = AccessTools.Field(_playerType, "hostile");
 			_previewUpdate = AccessTools.Method(_playerType, "PlayerFrame");
@@ -1469,6 +1473,7 @@ namespace ZazaFull
 		{
 			_playerPreview = null;
 			_previewPlayerIndex = -1;
+			_previewNeedsRefresh = false;
 			_spectatedPlayerIndex = -1;
 		}
 
@@ -1675,11 +1680,9 @@ namespace ZazaFull
 			}
 
 			object position = _position?.GetValue(player);
-			object velocity = _velocity?.GetValue(player);
 			var info = new StackLayout((int)x + 270, (int)y + 86, 440, 4);
 			info.Label(position == null ? "Position unavailable" :
 				$"Position: {GetVectorX(position) / 16f:0}, {GetVectorY(position) / 16f:0}");
-			info.Label("Activity: " + DescribePlayerActivity(velocity, ReadIntField(_itemAnimation, player)));
 		}
 
 		private void DrawHoveredItemTooltip()
@@ -2020,10 +2023,15 @@ namespace ZazaFull
 			{
 				return;
 			}
+			if (IsAnyPlayerTeleporting())
+			{
+				_previewNeedsRefresh = true;
+				return;
+			}
 
 			try
 			{
-				if (_playerPreview == null || _previewPlayerIndex != _selectedPlayerIndex)
+				if (_previewNeedsRefresh || _playerPreview == null || _previewPlayerIndex != _selectedPlayerIndex)
 				{
 					MethodInfo clone = AccessTools.Method(_playerType, "Clone");
 					if (clone == null)
@@ -2036,6 +2044,7 @@ namespace ZazaFull
 					_previewUpdate?.Invoke(_playerPreview, null);
 					_previewPlayerIndex = _selectedPlayerIndex;
 					_previewRefreshTicks = 0;
+					_previewNeedsRefresh = false;
 				}
 
 				if (++_previewRefreshTicks % 5 == 0)
@@ -2091,17 +2100,26 @@ namespace ZazaFull
 			return field == null || instance == null ? 0 : Convert.ToInt32(field.GetValue(instance), CultureInfo.InvariantCulture);
 		}
 
-		private static string DescribePlayerActivity(object velocity, int itemAnimation)
+		private bool IsAnyPlayerTeleporting()
 		{
-			if (itemAnimation > 0)
+			Array players = _playerArray?.GetValue(null) as Array;
+			if (players == null)
 			{
-				return "using item";
+				return false;
 			}
-			if (velocity != null && Math.Abs(GetVectorY(velocity)) > 0.1f)
+			foreach (object player in players)
 			{
-				return GetVectorY(velocity) < 0 ? "jumping / falling" : "airborne";
+				if (player == null || (_active != null && !(bool)_active.GetValue(player)))
+				{
+					continue;
+				}
+				if ((_teleporting != null && (bool)_teleporting.GetValue(player)) ||
+					(_teleportTime != null && Convert.ToSingle(_teleportTime.GetValue(player), CultureInfo.InvariantCulture) > 0f))
+				{
+					return true;
+				}
 			}
-			return velocity != null && Math.Abs(GetVectorX(velocity)) > 0.1f ? "walking" : "standing";
+			return false;
 		}
 
 		private object GetLocalPlayer()
